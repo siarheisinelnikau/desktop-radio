@@ -274,19 +274,19 @@ pub fn apply(installed: &Path, key: &str, pid: u32, hash: &str) -> Result<()> {
     result
 }
 
-pub fn cleanup(key: &str) {
+pub fn cleanup(key: &str) -> Option<std::thread::JoinHandle<()>> {
     if !valid_key(key) {
-        return;
+        return None;
     }
     let filename = helper_path(key);
-    std::thread::spawn(move || {
+    Some(std::thread::spawn(move || {
         for _ in 0..20 {
             if !filename.exists() || fs::remove_file(&filename).is_ok() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-    });
+    }))
 }
 
 fn helper_path(key: &str) -> PathBuf {

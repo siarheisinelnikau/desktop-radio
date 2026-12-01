@@ -1,11 +1,13 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::{
-    audio::{self, Engine, METER_SIZE, Signal, Status},
+    audio::{self, Engine, Signal, Status},
     canvas::{Area, Canvas, GdiPlus, Surface},
     http::wide,
+    instance::{self, ACTIVATE, Instance},
     intro::{Animation, END_MS, FRAME_MS, Frame},
     media::{MediaKey, MediaSession},
+    meter::Meter,
     model::{Catalog, GROUPS, Preferences, UnavailableAt, data_dir, label, now},
     ui::{
         self, Action, COMPACT_WIDTH, EDIT, HEIGHT, Hit, LIST, MANAGE_LIST, Page, Palette,
@@ -14,18 +16,14 @@ use crate::{
     updates::{self, Check, Release},
 };
 use anyhow::{Context, Result, bail, ensure};
-use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 use std::{
     cell::RefCell,
     ffi::{OsString, c_void},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, Sender},
-    },
-    time::{Duration, Instant},
+    sync::mpsc::{self, Receiver, Sender},
+    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -42,16 +40,14 @@ use windows_sys::Win32::{
             HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
             RegSetKeyValueW,
         },
-        Threading::{CreateMutexW, GetCurrentProcess, GetProcessTimes},
+        Threading::{GetCurrentProcess, GetProcessTimes},
     },
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
-const CLASS: &str = "DesktopRadio.TrayWindow";
 const COMPACT_CLASS: &str = "DesktopRadio.CompactWindow";
 const WAKE: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
-const ACTIVATE: u32 = WM_APP + 3;
 const EDIT_KEY: u32 = WM_APP + 4;
 const LAYER_FRAME: u32 = WM_APP + 5;
 const METER_TIMER: usize = 1;
@@ -110,15 +106,13 @@ pub fn run() -> Result<()> {
             unicode(&arguments[3])?.parse()?,
             unicode(&arguments[4])?,
         ),
-        ("--diagnose-ui", 2) => run_window(
-            Some(Diagnostics::new(PathBuf::from(&arguments[1]))),
-            false,
-            false,
-        ),
+        ("--diagnose-ui", 2) => {
+            run_window(Some(Diagnostics::new(PathBuf::from(&arguments[1]))), None)
+        }
         ("--diagnose-layout", 2) => {
             let mut report = Diagnostics::new(PathBuf::from(&arguments[1]));
             report.measure_layout = true;
-            run_window(Some(report), false, false)
+            run_window(Some(report), None)
         }
         ("--diagnose-meter", 4..=5) => {
             let mode = unicode(&arguments[3])?;
@@ -135,14 +129,14 @@ pub fn run() -> Result<()> {
                 ensure!(unicode(layout)? == "compact", "Unknown diagnostic layout");
                 report.meter_compact = true;
             }
-            run_window(Some(report), false, false)
+            run_window(Some(report), None)
         }
-        ("--cleanup-update" | "--update-failed", 2) => {
-            updates::cleanup(unicode(&arguments[1])?);
-            run_window(None, action == "--update-failed", false)
-        }
-        ("", 0) => run_window(None, false, false),
-        ("--autostart", 1) => run_window(None, false, true),
+        ("--cleanup-update" | "--update-failed", 2) => run_normal(
+            false,
+            Some((unicode(&arguments[1])?, action == "--update-failed")),
+        ),
+        ("", 0) => run_normal(false, None),
+        ("--autostart", 1) => run_normal(true, None),
         _ => bail!("Unknown arguments"),
     }
 }
@@ -151,40 +145,54 @@ fn unicode(string: &OsString) -> Result<&str> {
     string.to_str().context("Invalid Unicode argument")
 }
 
-fn run_window(report: Option<Diagnostics>, update_failed: bool, autostart: bool) -> Result<()> {
-    let _gdi = GdiPlus::start()?;
-    let _instance_guard = if report.is_none() {
-        let mutex = unsafe { CreateMutexW(null(), 0, wide("Local\\DesktopRadio.Rust").as_ptr()) };
-        ensure!(!mutex.is_null(), "Create the application instance mutex");
-        let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        let guard = InstanceGuard(mutex);
-        if exists {
-            if autostart {
-                return Ok(());
-            }
-            for _ in 0..20 {
-                let window = unsafe { FindWindowW(wide(CLASS).as_ptr(), null()) };
-                if !window.is_null() {
-                    unsafe {
-                        PostMessageW(window, ACTIVATE, 0, 0);
-                    }
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(35));
-            }
-            bail!("Desktop Radio is starting");
+fn run_normal(autostart: bool, update_restart: Option<(&str, bool)>) -> Result<()> {
+    let instance = Instance::acquire(autostart)?;
+    let cleanup = update_restart.and_then(|(key, _)| updates::cleanup(key));
+    let Some(instance) = instance else {
+        if let Some(cleanup) = cleanup {
+            let _ = cleanup.join();
         }
-        Some(guard)
-    } else {
-        None
+        return Ok(());
     };
+    run_window(
+        None,
+        Some(Startup {
+            instance: &instance,
+            update_failed: update_restart.is_some_and(|(_, failed)| failed),
+            autostart,
+        }),
+    )
+}
+
+struct Startup<'a> {
+    instance: &'a Instance,
+    update_failed: bool,
+    autostart: bool,
+}
+
+fn run_window(report: Option<Diagnostics>, startup: Option<Startup<'_>>) -> Result<()> {
+    let _gdi = GdiPlus::start()?;
     let diagnostic = report.is_some();
     let (window, compact_window) = create_windows(diagnostic)?;
-    let mut app = App::new(window, compact_window, report)?;
-    if autostart && !app.prefs.start_with_windows {
+    let mut app = match App::new(window, compact_window, report) {
+        Ok(app) => app,
+        Err(error) => {
+            // SAFETY: this thread created both windows and has not transferred
+            // ownership to an App.
+            unsafe {
+                DestroyWindow(compact_window);
+                DestroyWindow(window);
+            }
+            return Err(error);
+        }
+    };
+    if startup.as_ref().is_some_and(|startup| startup.autostart) && !app.prefs.start_with_windows {
         return Ok(());
     }
-    if update_failed {
+    if startup
+        .as_ref()
+        .is_some_and(|startup| startup.update_failed)
+    {
         app.update = UpdateDisplay::InstallFailed;
         app.set_page(Page::Settings);
     }
@@ -204,8 +212,8 @@ fn run_window(report: Option<Diagnostics>, update_failed: bool, autostart: bool)
                     None,
                 );
             }
-        } else {
-            if !autostart {
+        } else if let Some(startup) = &startup {
+            if !startup.autostart {
                 app.startup_failed = set_windows_startup(app.prefs.start_with_windows).is_err();
             }
             if app.prefs.play_on_startup {
@@ -213,14 +221,20 @@ fn run_window(report: Option<Diagnostics>, update_failed: bool, autostart: bool)
                     app.tune(index);
                 }
             }
-            if app.prefs.check_updates_on_startup && !update_failed {
+            if app.prefs.check_updates_on_startup && !startup.update_failed {
                 app.check_update(false);
             }
-            if update_failed || (!autostart && !app.tray.registered) {
-                app.show(!update_failed);
+            if startup.update_failed || (!startup.autostart && !app.tray.registered) {
+                app.show(!startup.update_failed);
             }
         }
     });
+    if let Some(startup) = startup
+        && let Err(error) = startup.instance.mark_ready()
+    {
+        APP.with(|state| state.borrow_mut().take());
+        return Err(error);
+    }
     let mut message = MSG::default();
     let mut result;
     while {
@@ -298,21 +312,12 @@ fn set_windows_startup(enabled: bool) -> Result<()> {
     Ok(())
 }
 
-struct InstanceGuard(HANDLE);
-impl Drop for InstanceGuard {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-
 fn create_windows(diagnostic: bool) -> Result<(HWND, HWND)> {
     let instance = unsafe { GetModuleHandleW(null()) };
     let class = wide(if diagnostic {
         "DesktopRadio.DiagnosticWindow"
     } else {
-        CLASS
+        instance::WINDOW_CLASS
     });
     let title = wide("Desktop Radio");
     let compact_class = wide(if diagnostic {
@@ -412,6 +417,7 @@ struct App {
     compact_window: HWND,
     active_popup: HWND,
     layer_frame_pending: bool,
+    quitting: bool,
     edit: HWND,
     edit_font: HFONT,
     edit_brush: HBRUSH,
@@ -524,6 +530,7 @@ impl App {
             compact_window,
             active_popup: window,
             layer_frame_pending: false,
+            quitting: false,
             edit,
             edit_font: null_mut(),
             edit_brush: null_mut(),
@@ -630,7 +637,9 @@ impl App {
                 true
             }
             ACTIVATE => {
-                self.show(true);
+                if !self.quitting {
+                    instance::handle_activation(w, || self.show(true));
+                }
                 true
             }
             TRAY => {
@@ -2452,6 +2461,7 @@ impl App {
     }
 
     fn quit(&mut self) {
+        self.quitting = true;
         self.engine.stop();
         self.save();
         self.tray.remove();
@@ -2952,146 +2962,6 @@ fn copy_wide(destination: &mut [u16], text: &str) {
         used += units.len();
     }
     destination[used] = 0;
-}
-
-struct Meter {
-    fft: Arc<dyn Fft<f32>>,
-    window: [f32; METER_SIZE],
-    input: [Complex32; METER_SIZE],
-    spectrum: [f32; 16],
-    waveform: [f32; 100],
-    spectrum_target: [f32; 16],
-    waveform_target: [f32; 100],
-    ready: bool,
-    revision: u64,
-    updated: Instant,
-}
-
-impl Meter {
-    fn new() -> Self {
-        Self {
-            fft: FftPlanner::new().plan_fft_forward(METER_SIZE),
-            window: std::array::from_fn(|i| {
-                0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (METER_SIZE - 1) as f32).cos()
-            }),
-            input: [Complex32::new(0., 0.); METER_SIZE],
-            spectrum: [0.; 16],
-            waveform: [0.; 100],
-            spectrum_target: [0.; 16],
-            waveform_target: [0.; 100],
-            ready: false,
-            revision: 0,
-            updated: Instant::now(),
-        }
-    }
-
-    fn reset(&mut self) {
-        self.ready = false;
-        self.spectrum.fill(0.);
-        self.waveform.fill(0.);
-        self.spectrum_target.fill(0.);
-        self.waveform_target.fill(0.);
-    }
-    fn spectrum(&self) -> &[f32] {
-        if self.ready { &self.spectrum } else { &[] }
-    }
-    fn waveform(&self) -> &[f32] {
-        if self.ready { &self.waveform } else { &[] }
-    }
-
-    fn update(&mut self, signal: Signal, smooth: bool, waveform: bool) -> bool {
-        let fresh = signal.revision != 0 && signal.revision != self.revision;
-        if fresh {
-            self.revision = signal.revision;
-            if waveform {
-                let count = self.waveform_target.len();
-                for (index, target) in self.waveform_target.iter_mut().enumerate() {
-                    let low = index * METER_SIZE / count;
-                    let high = (index + 1) * METER_SIZE / count;
-                    *target =
-                        signal.values[low..high].iter().sum::<f32>() / (high - low) as f32 * 2.2;
-                }
-            } else {
-                self.analyze_spectrum(&signal);
-            }
-        }
-        if !self.ready && !fresh {
-            return false;
-        }
-        let now = Instant::now();
-        let seconds = now.duration_since(self.updated).as_secs_f32();
-        self.updated = now;
-        let animate = self.ready && smooth;
-        let first = !self.ready;
-        self.ready = true;
-        let changed = if waveform {
-            follow_signal(
-                &mut self.waveform,
-                &self.waveform_target,
-                animate,
-                seconds,
-                58.,
-                58.,
-            )
-        } else {
-            follow_signal(
-                &mut self.spectrum,
-                &self.spectrum_target,
-                animate,
-                seconds,
-                58.,
-                8.,
-            )
-        };
-        first || changed
-    }
-
-    fn analyze_spectrum(&mut self, signal: &Signal) {
-        for (index, buffered) in self.input.iter_mut().enumerate() {
-            *buffered = Complex32::new(signal.values[index] * self.window[index], 0.);
-        }
-        self.fft.process(&mut self.input);
-        for (index, target) in self.spectrum_target.iter_mut().enumerate() {
-            let bin = |step: usize| {
-                (39. * 1.45_f32.powi(step as i32) * METER_SIZE as f32 / signal.rate as f32) as usize
-            };
-            let start = bin(index).clamp(1, METER_SIZE / 2 - 1);
-            let end = bin(index + 1).clamp(start + 1, METER_SIZE / 2);
-            let power = self.input[start..end]
-                .iter()
-                .map(|bin| bin.norm_sqr())
-                .fold(0., f32::max);
-            let db = 10.
-                * (power * 16. / (METER_SIZE * METER_SIZE) as f32)
-                    .max(1e-10)
-                    .log10();
-            *target = ((db + 61.) / 61.).clamp(0., 1.);
-        }
-    }
-}
-
-fn follow_signal(
-    levels: &mut [f32],
-    targets: &[f32],
-    animate: bool,
-    seconds: f32,
-    attack: f32,
-    release: f32,
-) -> bool {
-    let rising = 1. - (-seconds * attack).exp();
-    let falling = 1. - (-seconds * release).exp();
-    let mut changed = false;
-    for (level, &target) in levels.iter_mut().zip(targets) {
-        let delta = target - *level;
-        let next = if !animate || delta.abs() < 0.005 {
-            target
-        } else {
-            *level + delta * if delta > 0. { rising } else { falling }
-        };
-        changed |= next != *level;
-        *level = next;
-    }
-    changed
 }
 
 struct Diagnostics {
