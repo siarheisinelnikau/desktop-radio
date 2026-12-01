@@ -2,7 +2,7 @@
 
 [Download the latest Windows release](https://github.com/siarheisinelnikau/desktop-radio/releases/latest)
 
-Desktop Radio is a portable internet radio for Windows 10 and 11 (x64). Run the single `DesktopRadio-v0.3.2.exe`, then click its icon in the notification area to open the player. Playback continues when you close the panel. Right-click the icon for playback controls, Settings, and Quit.
+Desktop Radio is a portable internet radio for Windows 10 and 11 (x64). Run the single `DesktopRadio-v0.3.3.exe`, then click its icon in the notification area to open the player. Playback continues when you close the panel. Right-click the icon for playback controls, Settings, and Quit.
 
 The executable contains the Rust runtime, audio decoders, station catalog, and application icon. It uses the APIs provided by Windows and runs without an installer, additional runtimes, or companion files.
 
@@ -21,6 +21,7 @@ For the Voyah Free center display, see [Voyah Radio for Android](https://github.
 - Switch stations in the tray or with Windows media controls. Optionally resume the last station when the application starts.
 - Start Desktop Radio in the notification area when you sign in to Windows. This is enabled by default and can be disabled in Settings.
 - Choose separately whether the opening animation plays on launches that show the player and when you open it from the notification area.
+- Click the opening animation or press Escape to go straight to the player. The animation respects the Windows motion setting.
 - Shape the sound with a ten-band equalizer from 31 Hz to 16 kHz. Choose a live spectrum or waveform and a graphite or amber theme.
 - Use the interface in English, Russian, or Kazakh. Press Escape to close search or dismiss the player.
 - Check for updates from Settings. The optional startup check runs in the background. An accepted update is verified against its published SHA-256 checksum before the executable is replaced.
@@ -41,7 +42,7 @@ Use Rust 1.96 or later with the Windows MSVC toolchain and Windows SDK.
 
 ```powershell
 cargo build --release --locked --target x86_64-pc-windows-msvc
-Copy-Item target/x86_64-pc-windows-msvc/release/DesktopRadio.exe DesktopRadio-v0.3.2.exe
+Copy-Item target/x86_64-pc-windows-msvc/release/DesktopRadio.exe DesktopRadio-v0.3.3.exe
 ```
 
 The application saves preferences in `%LOCALAPPDATA%\DesktopRadio\settings.json`. Updating the executable preserves that file.

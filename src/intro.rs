@@ -5,11 +5,13 @@ use crate::{
     model::label,
     ui::{HEIGHT, Palette},
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub const FRAME_MS: u32 = 15;
-pub const END_MS: f32 = 1720.;
-const DISMISS_MS: f32 = 340.;
+// Start with the mast already visible while retaining the authored signal and iris timing.
+const ARTWORK_START_MS: f32 = 300.;
+const ARTWORK_END_MS: f32 = 1720.;
+pub const END_MS: f32 = ARTWORK_END_MS - ARTWORK_START_MS;
 const OPEN_START: f32 = 1380.;
 const IRIS_CLEAR: f32 = 0.68;
 const TIP: (f32, f32) = (60., 28.);
@@ -18,25 +20,17 @@ const WARM: Color = rgb(0xe1c992);
 const WHITE: Color = rgb(0xffffff);
 
 #[derive(Clone, Copy)]
-pub struct Frame {
-    millis: f32,
-    dismiss: f32,
-}
+pub struct Frame(f32);
 
 impl Frame {
     pub fn at(millis: f32) -> Self {
-        Self {
-            millis,
-            dismiss: 0.,
-        }
+        Self(millis)
     }
 }
 
 pub struct Animation {
     frame: Frame,
     started: Instant,
-    last: Instant,
-    dismissal: Option<Instant>,
 }
 
 impl Animation {
@@ -44,8 +38,6 @@ impl Animation {
         Self {
             frame: Frame::at(0.),
             started: now,
-            last: now,
-            dismissal: None,
         }
     }
 
@@ -53,24 +45,11 @@ impl Animation {
         self.frame
     }
 
-    pub fn dismiss(&mut self, now: Instant) {
-        self.dismissal.get_or_insert(now);
-    }
-
     pub fn advance(&mut self, now: Instant) -> bool {
-        let elapsed = |instant| now.saturating_duration_since(instant).as_secs_f32() * 1000.;
-        // Skip at most two frames after a short stall. A slow machine still finishes.
-        let gap = elapsed(self.last).min(2. * FRAME_MS as f32);
-        self.frame.millis = (self.frame.millis + gap).max(elapsed(self.started) - END_MS * 0.5);
-        self.last = now;
-        if let Some(start) = self.dismissal {
-            self.frame.dismiss = (elapsed(start) / DISMISS_MS).min(1.);
-        }
-        self.frame.millis >= END_MS || self.frame.dismiss >= 1.
-    }
-
-    pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
+        let millis = now.saturating_duration_since(self.started).as_secs_f64() * 1000.;
+        // A missed paint skips a frame rather than stretching the visible introduction.
+        self.frame = Frame::at(millis.min(f64::from(END_MS)) as f32);
+        millis >= f64::from(END_MS)
     }
 }
 
@@ -162,7 +141,7 @@ const DIAL_Y: f32 = TITLE_TOP + TITLE_HEIGHT + 10. + 9.;
 const CAPTION_TOP: f32 = DIAL_Y + 12.;
 
 pub struct Scene {
-    frame: Frame,
+    artwork_ms: f32,
     viewport: Area,
     open: f32,
     reveal: f32,
@@ -172,11 +151,11 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(frame: Frame, width: f32) -> Self {
-        let t = frame.millis;
-        let open = span(t, OPEN_START, END_MS).max(frame.dismiss);
-        let leave = span(t, 1320., 1640.).max(frame.dismiss);
+        let t = ARTWORK_START_MS + frame.0;
+        let open = span(t, OPEN_START, ARTWORK_END_MS);
+        let leave = span(t, 1320., 1640.);
         Self {
-            frame,
+            artwork_ms: t,
             viewport: Area::new(0., 0., width, HEIGHT as f32),
             open,
             reveal: ease(t, 120., 420.),
@@ -252,7 +231,7 @@ impl Scene {
     }
 
     fn foreground(&self, canvas: &mut Canvas, p: Palette, language: &str) {
-        let t = self.frame.millis;
+        let t = self.artwork_ms;
         let out = self.strength;
         let charge_now = charge(t);
         let center = self.tip().0;
@@ -318,23 +297,19 @@ impl Scene {
             draw_tip(canvas, t, &metal, p.accent, out);
         });
 
-        let title = ease(t, 340., 600.);
-        if title > 0. {
+        // Clear the splash text before the player's labels appear through the iris.
+        let text_opacity = 1. - ease(t, 1210., OPEN_START);
+        if text_opacity > 0. {
             canvas.text(
-                Area::new(
-                    16.,
-                    TITLE_TOP + 6. * (1. - title),
-                    self.viewport.w - 32.,
-                    TITLE_HEIGHT,
-                ),
+                Area::new(16., TITLE_TOP, self.viewport.w - 32., TITLE_HEIGHT),
                 "Desktop Radio",
                 24,
                 true,
-                alpha(mix(p.text, p.accent, charge_now * 0.85), title * out),
+                alpha(mix(p.text, p.accent, charge_now * 0.85), text_opacity),
                 Align::Center,
             );
         }
-        draw_dial(canvas, center, t, p, charge_now, out);
+        draw_dial(canvas, center, t, p, charge_now, text_opacity);
         let caption = ease(t, 500., 760.);
         if caption > 0. {
             canvas.text(
@@ -347,7 +322,7 @@ impl Scene {
                 label("Internet radio", language),
                 14,
                 false,
-                alpha(p.muted, caption * out),
+                alpha(p.muted, caption * text_opacity),
                 Align::Center,
             );
         }
@@ -626,14 +601,15 @@ fn draw_dial(canvas: &Canvas, center: f32, t: f32, p: Palette, charge_now: f32, 
 mod tests {
     use super::*;
     use crate::ui::{COMPACT_WIDTH, WIDTH};
+    use std::time::Duration;
 
     #[test]
     fn every_open_hides_player_until_iris() {
         for width in [WIDTH as f32, COMPACT_WIDTH as f32] {
-            for millis in [0., 15., 120., 240., 800., 1320., 1380.] {
+            for millis in [0., 15., 120., 240., 800., OPEN_START - ARTWORK_START_MS] {
                 assert!(Scene::new(Frame::at(millis), width).content().is_none());
             }
-            let (_, scale) = Scene::new(Frame::at(1450.), width).content().unwrap();
+            let (_, scale) = Scene::new(Frame::at(1150.), width).content().unwrap();
             assert!((0.92..1.).contains(&scale));
             let (tip, scale) = Scene::new(Frame::at(END_MS), width).content().unwrap();
             assert_eq!((tip.0, scale), (width * 0.5, 1.));
@@ -641,15 +617,14 @@ mod tests {
     }
 
     #[test]
-    fn late_frame_stays_bounded_and_tap_uses_original_exit_duration() {
+    fn late_paint_does_not_extend_the_intro() {
         let start = Instant::now();
         let mut animation = Animation::new(start);
         assert!(!animation.advance(start + Duration::from_millis(250)));
-        assert_eq!(animation.frame().millis, 2. * FRAME_MS as f32);
-        let tapped = start + Duration::from_millis(300);
-        animation.dismiss(tapped);
-        animation.dismiss(tapped + Duration::from_millis(100));
-        assert!(!animation.advance(tapped + Duration::from_millis(339)));
-        assert!(animation.advance(tapped + Duration::from_millis(340)));
+        assert_eq!(animation.frame().0, 250.);
+        assert!(!animation.advance(start + Duration::from_millis(1419)));
+        assert!(animation.advance(start + Duration::from_millis(1420)));
+        assert!(animation.advance(start + Duration::from_secs(3)));
+        assert_eq!(animation.frame().0, END_MS);
     }
 }

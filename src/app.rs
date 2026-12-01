@@ -106,9 +106,16 @@ pub fn run() -> Result<()> {
             unicode(&arguments[3])?.parse()?,
             unicode(&arguments[4])?,
         ),
-        ("--diagnose-ui", 2 | 3) => {
+        ("--diagnose-ui", 2..=4) => {
             let mut report = Diagnostics::new(PathBuf::from(&arguments[1]));
             report.preferences = arguments.get(2).map(PathBuf::from);
+            if let Some(motion) = arguments.get(3) {
+                ensure!(
+                    unicode(motion)? == "reduced-motion",
+                    "Unknown motion fixture"
+                );
+                report.reduce_motion = true;
+            }
             run_window(Some(report), None)
         }
         ("--diagnose-layout", 2) => {
@@ -788,10 +795,6 @@ impl App {
                 true
             }
             WM_LBUTTONDOWN => {
-                if self.intro.is_some() {
-                    self.dismiss_intro();
-                    return Some(0);
-                }
                 let (x, y) = self.logical(l);
                 self.press_at(hwnd, x, y);
                 true
@@ -855,6 +858,7 @@ impl App {
                     .is_some_and(|surface| surface.blit(dc))
             {
                 self.presents += 1;
+                self.record_intro_handoff();
                 if meter_only {
                     if let Some(report) = &mut self.report {
                         report
@@ -952,8 +956,18 @@ impl App {
             let client_covered = (sample && self.report.is_some()).then(|| {
                 let mut area = RECT::default();
                 GetClientRect(self.window, &mut area) != 0
-                    && GetPixel(dc, area.right / 4, area.bottom / 4) == background
-                    && GetPixel(dc, area.right * 3 / 4, area.bottom / 2) == background
+                    && [(0.25, 0.25), (0.50, 0.35), (0.75, 0.50)]
+                        .into_iter()
+                        .all(|(x, y)| {
+                            let x = (area.right as f32 * x) as i32;
+                            let y = (area.bottom as f32 * y) as i32;
+                            let expected = self
+                                .surface
+                                .as_ref()
+                                .filter(|_| prepared)
+                                .map_or(background, |surface| GetPixel(surface.dc, x, y));
+                            expected != CLR_INVALID && GetPixel(dc, x, y) == expected
+                        })
             });
             ReleaseDC(self.window, dc);
             if presented {
@@ -1181,6 +1195,7 @@ impl App {
         }
         self.presents += 1;
         self.choose_visible_popup(self.compact_window);
+        self.record_intro_handoff();
         self.record_popup_frame(measure, meter_only);
         true
     }
@@ -1262,9 +1277,12 @@ impl App {
             return;
         }
         self.place();
-        let animate = self.page == Page::Player
-            && opening.splash_enabled(&self.prefs)
-            && (self.report.is_some() || client_animations_enabled());
+        let animations_allowed = self
+            .report
+            .as_ref()
+            .map_or_else(client_animations_enabled, |report| !report.reduce_motion);
+        let animate =
+            self.page == Page::Player && opening.splash_enabled(&self.prefs) && animations_allowed;
         if self.uses_layered_popup() {
             self.visible = true;
             self.start_opening_frame(animate);
@@ -1318,18 +1336,7 @@ impl App {
             let compositor_ready = presented && unsafe { DwmFlush() } >= 0;
             let uncloaked = self.set_cloak(false);
             if let Some(report) = &mut self.report {
-                let covered = prepared
-                    && self.surface.as_ref().is_some_and(|surface| {
-                        [(0.12, 0.12), (0.84, 0.15), (0.50, 0.51), (0.80, 0.86)]
-                            .into_iter()
-                            .all(|(x, y)| unsafe {
-                                GetPixel(
-                                    surface.dc,
-                                    (surface.width as f32 * x) as i32,
-                                    (surface.height as f32 * y) as i32,
-                                ) == background
-                            })
-                    });
+                let covered = prepared && self.hits.is_empty();
                 report.opening_frames.push(serde_json::json!({
                     "covered": covered, "client_covered": client_covered, "presented": presented,
                     "compositor_ready": compositor_ready, "uncloaked": uncloaked,
@@ -1357,14 +1364,15 @@ impl App {
         self.dirty = true;
         if animate {
             self.intro = Some(Animation::new(Instant::now()));
-            if let Some(report) = &mut self.report {
-                report.intro_start = Some((cpu_milliseconds(), self.renders));
-            }
         }
     }
 
     fn run_intro_timer(&mut self) {
-        self.intro = Some(Animation::new(Instant::now()));
+        let start = Instant::now();
+        self.intro = Some(Animation::new(start));
+        if let Some(report) = &mut self.report {
+            report.intro_start = Some((start, cpu_milliseconds(), self.renders));
+        }
         if unsafe { SetTimer(self.window, INTRO_TIMER, FRAME_MS, None) } == 0 {
             self.end_intro();
         }
@@ -1382,10 +1390,10 @@ impl App {
         self.wheel_remainder = 0;
         self.reset_panel_resize();
         self.finish_search(false);
-        if self.intro.take().is_some() {
-            if let Some(report) = &mut self.report {
-                report.intro_start = None;
-            }
+        self.intro = None;
+        if let Some(report) = &mut self.report {
+            report.intro_start = None;
+            report.intro_skip = None;
         }
         self.hot = None;
         self.focus = None;
@@ -1475,6 +1483,10 @@ impl App {
     }
 
     fn press_at(&mut self, hwnd: HWND, x: f32, y: f32) {
+        if self.intro.is_some() {
+            self.end_intro();
+            return;
+        }
         let Some(action) = self.at(x, y) else { return };
         self.focus = None;
         if self.report.is_none() && action != Action::Search {
@@ -1969,7 +1981,7 @@ impl App {
         match key {
             VK_ESCAPE => {
                 if self.intro.is_some() {
-                    self.dismiss_intro();
+                    self.end_intro();
                 } else if self.page != Page::Player {
                     self.set_page(self.page.back());
                 } else if self.station_list_ready() && self.search_open {
@@ -2020,7 +2032,7 @@ impl App {
             }
             VK_RETURN | VK_SPACE if !from_edit => {
                 if self.intro.is_some() {
-                    self.dismiss_intro();
+                    self.end_intro();
                 } else if let Some(action) = self.focus.filter(|action| !action.is_slider()) {
                     self.perform(action, 0., 0.);
                 } else if key == VK_SPACE && self.focus.is_none() {
@@ -2383,9 +2395,19 @@ impl App {
         }
     }
 
-    fn dismiss_intro(&mut self) {
-        if let Some(intro) = &mut self.intro {
-            intro.dismiss(Instant::now());
+    fn record_intro_handoff(&mut self) {
+        if self.intro.is_none()
+            && let Some(report) = &mut self.report
+            && let Some((started, cpu, renders)) = report.intro_start.take()
+        {
+            let skip = report.intro_skip.take();
+            report.intros.push(serde_json::json!({
+                "wall_ms": started.elapsed().as_millis(),
+                "cpu_ms": cpu_milliseconds() - cpu,
+                "render": self.renders - renders,
+                "skip_input": skip.map(|(_, input)| input),
+                "skip_to_player_ms": skip.map(|(requested, _)| requested.elapsed().as_millis()),
+            }));
         }
     }
 
@@ -2393,16 +2415,8 @@ impl App {
         unsafe {
             KillTimer(self.window, INTRO_TIMER);
         }
-        let Some(intro) = self.intro.take() else {
+        if self.intro.take().is_none() {
             return;
-        };
-        if let Some(report) = &mut self.report {
-            if let Some((cpu, renders)) = report.intro_start.take() {
-                report.intros.push(serde_json::json!({
-                    "wall_ms": intro.elapsed().as_millis(), "cpu_ms": cpu_milliseconds() - cpu,
-                    "render": self.renders - renders,
-                }));
-            }
         }
         self.show_edit();
         self.meter_schedule();
@@ -2559,6 +2573,8 @@ impl App {
             "hiding during intro",
             "hidden after interruption",
             "hidden settled",
+            "pointer skip requested",
+            "pointer skip settled",
         ][phase];
         diagnostic.samples.push(serde_json::json!({
             "state": state,
@@ -2586,7 +2602,12 @@ impl App {
                 }
             }
             4 => {
-                self.dismiss_intro();
+                if self.intro.is_some() {
+                    if let Some(report) = &mut self.report {
+                        report.intro_skip = Some((Instant::now(), "keyboard"));
+                    }
+                    self.key(VK_ESCAPE, false);
+                }
                 unsafe {
                     SetTimer(self.window, DIAG_TIMER, 600, None);
                 }
@@ -2607,6 +2628,19 @@ impl App {
             7 => unsafe {
                 SetTimer(self.window, DIAG_TIMER, 750, None);
             },
+            8 => {
+                self.tray_event(NIN_SELECT);
+                unsafe { SetTimer(self.window, DIAG_TIMER, 200, None) };
+            }
+            9 => {
+                if self.intro.is_some() {
+                    if let Some(report) = &mut self.report {
+                        report.intro_skip = Some((Instant::now(), "pointer"));
+                    }
+                    self.press_at(self.active_popup, 24., 24.);
+                }
+                unsafe { SetTimer(self.window, DIAG_TIMER, 125, None) };
+            }
             _ => {
                 let diagnostic = self.report.take().unwrap();
                 let result = serde_json::json!({"pid": std::process::id(), "backend": "GDI+ into memory DIB; Win32 BitBlt",
@@ -3025,11 +3059,13 @@ fn copy_wide(destination: &mut [u16], text: &str) {
 struct Diagnostics {
     path: PathBuf,
     preferences: Option<PathBuf>,
+    reduce_motion: bool,
     initial_splash: bool,
     start: Instant,
     phase: usize,
     samples: Vec<serde_json::Value>,
-    intro_start: Option<(f64, u64)>,
+    intro_start: Option<(Instant, f64, u64)>,
+    intro_skip: Option<(Instant, &'static str)>,
     intros: Vec<serde_json::Value>,
     opening_frames: Vec<serde_json::Value>,
     meter_source: Option<(String, String)>,
@@ -3047,11 +3083,13 @@ impl Diagnostics {
         Self {
             path,
             preferences: None,
+            reduce_motion: false,
             initial_splash: false,
             start: Instant::now(),
             phase: 0,
             samples: Vec::new(),
             intro_start: None,
+            intro_skip: None,
             intros: Vec::new(),
             opening_frames: Vec::new(),
             meter_source: None,
@@ -3118,7 +3156,7 @@ fn capture(arguments: &[OsString]) -> Result<()> {
             .transpose()?
             .map(str::parse)
             .transpose()?
-            .unwrap_or(950.);
+            .unwrap_or(590.);
         ensure!(
             (0. ..=END_MS).contains(&time),
             "Screenshot time is outside the intro"
