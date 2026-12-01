@@ -689,6 +689,19 @@ impl Canvas {
         }
     }
 
+    pub fn wrapped_label(&mut self, area: Area, text: &str, size: u8, color: Color) {
+        // SAFETY: the string format belongs to this canvas and remains valid.
+        unsafe { GdipSetStringFormatFlags(self.format, StringFormatFlagsLineLimit) };
+        self.text(area, text, size, false, color, Align::Left);
+        // SAFETY: restore the format before rendering any other text.
+        unsafe {
+            GdipSetStringFormatFlags(
+                self.format,
+                StringFormatFlagsNoWrap | StringFormatFlagsLineLimit,
+            )
+        };
+    }
+
     pub fn text(
         &mut self,
         area: Area,

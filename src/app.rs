@@ -106,8 +106,10 @@ pub fn run() -> Result<()> {
             unicode(&arguments[3])?.parse()?,
             unicode(&arguments[4])?,
         ),
-        ("--diagnose-ui", 2) => {
-            run_window(Some(Diagnostics::new(PathBuf::from(&arguments[1]))), None)
+        ("--diagnose-ui", 2 | 3) => {
+            let mut report = Diagnostics::new(PathBuf::from(&arguments[1]));
+            report.preferences = arguments.get(2).map(PathBuf::from);
+            run_window(Some(report), None)
         }
         ("--diagnose-layout", 2) => {
             let mut report = Diagnostics::new(PathBuf::from(&arguments[1]));
@@ -170,6 +172,48 @@ struct Startup<'a> {
     autostart: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opening {
+    Launch,
+    Tray,
+    Immediate,
+}
+
+impl Opening {
+    fn at_startup(autostart: bool, tray_registered: bool, update_failed: bool) -> Option<Self> {
+        if update_failed {
+            Some(Self::Immediate)
+        } else if !autostart && !tray_registered {
+            Some(Self::Launch)
+        } else {
+            None
+        }
+    }
+
+    fn splash_enabled(self, prefs: &Preferences) -> bool {
+        match self {
+            Self::Launch => prefs.show_splash_on_launch,
+            Self::Tray => prefs.show_splash_from_tray,
+            Self::Immediate => false,
+        }
+    }
+}
+
+#[test]
+fn quiet_start_does_not_open_a_window() {
+    assert_eq!(Opening::at_startup(true, true, false), None);
+    assert_eq!(Opening::at_startup(true, false, false), None);
+    assert_eq!(Opening::at_startup(false, true, false), None);
+    assert_eq!(
+        Opening::at_startup(false, false, false),
+        Some(Opening::Launch)
+    );
+    assert_eq!(
+        Opening::at_startup(false, true, true),
+        Some(Opening::Immediate)
+    );
+}
+
 fn run_window(report: Option<Diagnostics>, startup: Option<Startup<'_>>) -> Result<()> {
     let _gdi = GdiPlus::start()?;
     let diagnostic = report.is_some();
@@ -203,7 +247,14 @@ fn run_window(report: Option<Diagnostics>, startup: Option<Startup<'_>>) -> Resu
                 .report
                 .as_ref()
                 .is_some_and(|report| report.measure_layout || report.meter_source.is_some());
-            app.show(!skip_initial_intro);
+            app.show(if skip_initial_intro {
+                Opening::Immediate
+            } else {
+                Opening::Launch
+            });
+            if let Some(report) = &mut app.report {
+                report.initial_splash = app.intro.is_some();
+            }
             unsafe {
                 SetTimer(
                     window,
@@ -224,8 +275,12 @@ fn run_window(report: Option<Diagnostics>, startup: Option<Startup<'_>>) -> Resu
             if app.prefs.check_updates_on_startup && !startup.update_failed {
                 app.check_update(false);
             }
-            if startup.update_failed || (!startup.autostart && !app.tray.registered) {
-                app.show(!startup.update_failed);
+            if let Some(opening) = Opening::at_startup(
+                startup.autostart,
+                app.tray.registered,
+                startup.update_failed,
+            ) {
+                app.show(opening);
             }
         }
     });
@@ -473,7 +528,9 @@ impl App {
     fn new(window: HWND, compact_window: HWND, report: Option<Diagnostics>) -> Result<Self> {
         let diagnostic = report.is_some();
         let settings = data_dir().join("settings.json");
-        let mut prefs = if diagnostic {
+        let mut prefs = if let Some(path) = report.as_ref().and_then(|r| r.preferences.as_ref()) {
+            Preferences::load(path)
+        } else if diagnostic {
             Preferences::default()
         } else {
             Preferences::load(&settings)
@@ -638,7 +695,7 @@ impl App {
             }
             ACTIVATE => {
                 if !self.quitting {
-                    instance::handle_activation(w, || self.show(true));
+                    instance::handle_activation(w, || self.show(Opening::Launch));
                 }
                 true
             }
@@ -1195,7 +1252,7 @@ impl App {
         }
     }
 
-    fn show(&mut self, intro: bool) {
+    fn show(&mut self, opening: Opening) {
         if self.visible {
             if self.report.is_none() {
                 unsafe {
@@ -1205,9 +1262,8 @@ impl App {
             return;
         }
         self.place();
-        let animate = intro
-            && self.page == Page::Player
-            && self.prefs.show_intro
+        let animate = self.page == Page::Player
+            && opening.splash_enabled(&self.prefs)
             && (self.report.is_some() || client_animations_enabled());
         if self.uses_layered_popup() {
             self.visible = true;
@@ -1838,7 +1894,8 @@ impl App {
             Action::Toggle(flag) => {
                 match flag {
                     Toggle::Smooth => self.prefs.smooth_visualization ^= true,
-                    Toggle::Intro => self.prefs.show_intro ^= true,
+                    Toggle::SplashOnLaunch => self.prefs.show_splash_on_launch ^= true,
+                    Toggle::SplashFromTray => self.prefs.show_splash_from_tray ^= true,
                     Toggle::WindowsStartup => {
                         let enabled = !self.prefs.start_with_windows;
                         self.startup_failed = set_windows_startup(enabled).is_err();
@@ -2380,21 +2437,21 @@ impl App {
                 if self.visible {
                     self.hide();
                 } else {
-                    self.show(true);
+                    self.show(Opening::Tray);
                 }
             }
             WM_LBUTTONUP if !self.tray.version_4 => {
                 if self.visible {
                     self.hide();
                 } else {
-                    self.show(true);
+                    self.show(Opening::Tray);
                 }
             }
             WM_CONTEXTMENU => self.menu(),
             WM_RBUTTONUP if !self.tray.version_4 => self.menu(),
             NIN_BALLOONUSERCLICK => {
                 self.set_page(Page::Settings);
-                self.show(false);
+                self.show(Opening::Immediate);
             }
             _ => (),
         }
@@ -2446,13 +2503,13 @@ impl App {
                 self.receive();
             }
             match action {
-                1 => self.show(true),
+                1 => self.show(Opening::Tray),
                 2 => self.toggle(),
                 3 => self.navigate(-1),
                 4 => self.navigate(1),
                 5 => {
                     self.set_page(Page::Settings);
-                    self.show(false);
+                    self.show(Opening::Immediate);
                 }
                 6 => self.quit(),
                 _ => (),
@@ -2555,7 +2612,8 @@ impl App {
                 let result = serde_json::json!({"pid": std::process::id(), "backend": "GDI+ into memory DIB; Win32 BitBlt",
                     "native_tray_registered": self.tray.registered, "media_session_attached": self.media.is_some(),
                     "native_icon_loaded": !self.tray.icon.is_null(), "tray_icon_rect": self.tray.rect().is_some(),
-                    "samples": diagnostic.samples, "intros": diagnostic.intros, "opening_frames": diagnostic.opening_frames});
+                    "initial_splash": diagnostic.initial_splash, "samples": diagnostic.samples,
+                    "intros": diagnostic.intros, "opening_frames": diagnostic.opening_frames});
                 let saved =
                     std::fs::write(diagnostic.path, serde_json::to_vec_pretty(&result).unwrap())
                         .is_ok();
@@ -2599,7 +2657,7 @@ impl App {
                 1500
             }
             3 => {
-                self.show(false);
+                self.show(Opening::Immediate);
                 1800
             }
             _ => {
@@ -2677,7 +2735,7 @@ impl App {
             }
             9 => 5000,
             10 => {
-                self.show(true);
+                self.show(Opening::Tray);
                 3100
             }
             11 => {
@@ -2966,6 +3024,8 @@ fn copy_wide(destination: &mut [u16], text: &str) {
 
 struct Diagnostics {
     path: PathBuf,
+    preferences: Option<PathBuf>,
+    initial_splash: bool,
     start: Instant,
     phase: usize,
     samples: Vec<serde_json::Value>,
@@ -2986,6 +3046,8 @@ impl Diagnostics {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
+            preferences: None,
+            initial_splash: false,
             start: Instant::now(),
             phase: 0,
             samples: Vec::new(),

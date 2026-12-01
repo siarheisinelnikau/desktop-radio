@@ -146,7 +146,8 @@ pub struct Preferences {
     pub theme: String,
     pub visualization: String,
     pub smooth_visualization: bool,
-    pub show_intro: bool,
+    pub show_splash_on_launch: bool,
+    pub show_splash_from_tray: bool,
     pub station_list_collapsed: bool,
     pub start_with_windows: bool,
     pub play_on_startup: bool,
@@ -198,7 +199,18 @@ impl Preferences {
     pub fn load(path: &Path) -> Self {
         let mut prefs: Self = std::fs::read(path)
             .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
+            .and_then(|data| {
+                let mut stored: serde_json::Value = serde_json::from_slice(&data).ok()?;
+                if let Some(fields) = stored.as_object_mut()
+                    && let Some(previous) = fields.remove("showIntro")
+                {
+                    fields
+                        .entry("showSplashOnLaunch")
+                        .or_insert_with(|| previous.clone());
+                    fields.entry("showSplashFromTray").or_insert(previous);
+                }
+                serde_json::from_value(stored).ok()
+            })
             .unwrap_or_default();
         prefs.volume = prefs.volume.min(100);
         prefs
@@ -239,7 +251,8 @@ impl Default for Preferences {
             theme: "graphite".into(),
             visualization: "spectrum".into(),
             smooth_visualization: true,
-            show_intro: true,
+            show_splash_on_launch: true,
+            show_splash_from_tray: true,
             station_list_collapsed: false,
             start_with_windows: true,
             play_on_startup: true,
@@ -256,6 +269,51 @@ impl Default for Preferences {
             order: HashMap::new(),
             unavailable: HashMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, time::SystemTime};
+
+    #[test]
+    fn splash_preferences_migrate_and_persist_independently() -> anyhow::Result<()> {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "desktop-radio-splash-{}-{timestamp}",
+            std::process::id()
+        ));
+        fs::create_dir(&folder)?;
+        let path = folder.join("settings.json");
+        let default = Preferences::load(&path);
+        assert!(default.show_splash_on_launch && default.show_splash_from_tray);
+
+        for enabled in [true, false] {
+            fs::write(&path, format!(r#"{{"showIntro":{enabled},"volume":37}}"#))?;
+            let mut prefs = Preferences::load(&path);
+            assert_eq!(prefs.show_splash_on_launch, enabled);
+            assert_eq!(prefs.show_splash_from_tray, enabled);
+            prefs.show_splash_on_launch = !enabled;
+            prefs.save(&path)?;
+
+            let mut restarted = Preferences::load(&path);
+            assert_eq!(restarted.show_splash_on_launch, !enabled);
+            assert_eq!(restarted.show_splash_from_tray, enabled);
+            assert_eq!(restarted.volume, 37);
+            restarted.show_splash_from_tray = !enabled;
+            restarted.save(&path)?;
+            let restarted = Preferences::load(&path);
+            assert_eq!(restarted.show_splash_on_launch, !enabled);
+            assert_eq!(restarted.show_splash_from_tray, !enabled);
+        }
+
+        fs::write(&path, br#"{"showIntro":false,"showSplashFromTray":true}"#)?;
+        let mixed = Preferences::load(&path);
+        assert!(!mixed.show_splash_on_launch && mixed.show_splash_from_tray);
+        fs::remove_file(path)?;
+        fs::remove_dir(folder)?;
+        Ok(())
     }
 }
 

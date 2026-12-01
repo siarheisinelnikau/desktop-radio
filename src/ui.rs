@@ -55,7 +55,8 @@ impl Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Toggle {
     Smooth,
-    Intro,
+    SplashOnLaunch,
+    SplashFromTray,
     WindowsStartup,
     Autoplay,
     StartupUpdates,
@@ -1130,11 +1131,17 @@ impl Draw<'_, '_> {
             prefs.smooth_visualization,
             self.tr("Smooth visualization"),
         );
-        self.switch(
+        self.checkbox(
             A::new(37., 440., 297., 43.),
-            Action::Toggle(Toggle::Intro),
-            prefs.show_intro,
-            self.tr("Show intro when opening the panel"),
+            Action::Toggle(Toggle::SplashOnLaunch),
+            prefs.show_splash_on_launch,
+            self.tr("Show splash screen on launch"),
+        );
+        self.checkbox(
+            A::new(37., 483., 297., 43.),
+            Action::Toggle(Toggle::SplashFromTray),
+            prefs.show_splash_from_tray,
+            self.tr("Show splash screen when opening from tray"),
         );
         self.text(
             A::new(378., 101., 302., 31.),
@@ -1291,6 +1298,33 @@ impl Draw<'_, '_> {
         self.group_tabs(A::new(22., 116., 676., 34.), true, true);
         self.group_tabs(A::new(22., 157., 676., 31.), true, false);
         self.rows(MANAGE_LIST, true);
+    }
+
+    fn checkbox(&mut self, area: A, action: Action, checked: bool, label: &str) {
+        let p = self.palette;
+        let (_, y) = area.center();
+        let x = area.right() - 12.;
+        let mark = A::new(x - 9., y - 9., 18., 18.);
+        self.canvas.wrapped_label(
+            A::new(area.x, area.y, area.w - 32., area.h),
+            label,
+            13,
+            p.text,
+        );
+        let (fill, edge) = if checked {
+            (p.accent, p.accent)
+        } else {
+            (p.panel, p.muted)
+        };
+        self.canvas.panel(mark, 4., fill, Some(edge));
+        if checked {
+            self.canvas
+                .line((x - 4.5, y), (x - 1., y + 3.5), p.accent_ink, 1.7);
+            self.canvas
+                .line((x - 1., y + 3.5), (x + 5., y - 3.5), p.accent_ink, 1.7);
+        }
+        self.surround(area, 9., action);
+        self.hit(action, area);
     }
 
     fn switch(&mut self, area: A, action: Action, on: bool, label: &str) {
