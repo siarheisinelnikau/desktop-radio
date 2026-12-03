@@ -1,6 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod opening_diagnostic;
+mod window_geometry;
 
 use crate::{
     audio::{self, Engine, Signal, Status},
@@ -10,7 +11,8 @@ use crate::{
     intro::{Animation, END_MS, FRAME_MS, Frame},
     media::{MediaKey, MediaSession},
     meter::Meter,
-    model::{Catalog, GROUPS, Preferences, UnavailableAt, data_dir, label, now},
+    model::{Catalog, GROUPS, Preferences, Theme, UnavailableAt, data_dir, label, now},
+    placement::Layout,
     ui::{
         self, Action, COMPACT_WIDTH, EDIT, HEIGHT, Hit, LIST, MANAGE_LIST, Page, Palette,
         Scrollbar, Toggle, UpdateDisplay, View, WIDTH,
@@ -18,7 +20,7 @@ use crate::{
     updates::{self, Check, Release},
 };
 use anyhow::{Context, Result, bail, ensure};
-use opening_diagnostic::OpeningProbe;
+use opening_diagnostic::{OpeningProbe, TRAY_PROBE_TAG};
 use std::{
     cell::RefCell,
     ffi::{OsString, c_void},
@@ -28,6 +30,7 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
     time::Instant,
 };
+use window_geometry::WindowDrag;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
@@ -45,7 +48,7 @@ use windows_sys::Win32::{
         },
         Threading::{GetCurrentProcess, GetProcessTimes},
     },
-    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    UI::{Controls::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 const COMPACT_CLASS: &str = "DesktopRadio.CompactWindow";
@@ -136,6 +139,7 @@ pub fn run() -> Result<()> {
             report.preferences = Some(PathBuf::from(&arguments[2]));
             let probe = OpeningProbe::load(Path::new(&arguments[4]))?;
             report.reduce_motion = probe.reduce_motion();
+            report.persist_preferences = probe.edits_preferences();
             report.opening_probe = Some(probe);
             run_window(
                 Some(report),
@@ -552,7 +556,7 @@ struct App {
     search_motion: Option<Transition>,
     popup_extent: (i32, i32),
     popup_limit: (i32, i32),
-    popup_anchor: POINT,
+    popup_layout: Option<Layout>,
     manage_group: &'static str,
     list: Vec<usize>,
     top: usize,
@@ -564,6 +568,7 @@ struct App {
     hot: Option<Action>,
     focus: Option<Action>,
     drag: Option<PointerDrag>,
+    window_drag: Option<WindowDrag>,
     wheel_remainder: i32,
     scale: f32,
     dirty: bool,
@@ -585,7 +590,11 @@ struct App {
 impl App {
     fn new(window: HWND, compact_window: HWND, report: Option<Diagnostics>) -> Result<Self> {
         let diagnostic = report.is_some();
-        let settings = data_dir().join("settings.json");
+        let settings = report
+            .as_ref()
+            .filter(|report| report.persist_preferences)
+            .and_then(|report| report.preferences.clone())
+            .unwrap_or_else(|| data_dir().join("settings.json"));
         let mut prefs = if let Some(path) = report.as_ref().and_then(|r| r.preferences.as_ref()) {
             Preferences::load(path)
         } else if diagnostic {
@@ -671,7 +680,7 @@ impl App {
             search_motion: None,
             popup_extent: (WIDTH, HEIGHT),
             popup_limit: (WIDTH, HEIGHT),
-            popup_anchor: POINT::default(),
+            popup_layout: None,
             manage_group: GROUPS[0],
             list: Vec::new(),
             top: 0,
@@ -683,6 +692,7 @@ impl App {
             hot: None,
             focus: None,
             drag: None,
+            window_drag: None,
             wheel_remainder: 0,
             scale: 1.,
             dirty: true,
@@ -770,6 +780,9 @@ impl App {
                     .as_mut()
                     .and_then(|report| report.opening_probe.as_mut())
                 {
+                    if w != TRAY_PROBE_TAG {
+                        return Some(0);
+                    }
                     probe.on_tray_callback(l);
                 }
                 self.tray_event(l as u32 & 0xffff);
@@ -794,21 +807,36 @@ impl App {
                 true
             }
             WM_SIZE => {
+                if hwnd == self.active_popup && w == SIZE_MINIMIZED as WPARAM {
+                    self.hide();
+                    return Some(0);
+                }
                 if hwnd == self.window && self.active_popup == self.window {
                     self.surface = None;
                     self.mark_dirty();
                 }
                 true
             }
-            WM_DPICHANGED => {
-                if self.visible {
-                    self.place();
-                    self.mark_dirty();
-                }
+            WM_DPICHANGED if hwnd == self.active_popup => {
+                self.reflow_popup();
                 true
             }
+            WM_DISPLAYCHANGE if hwnd == self.window => {
+                self.reflow_popup();
+                true
+            }
+            WM_SETTINGCHANGE if hwnd == self.window && w == SPI_SETWORKAREA as WPARAM => {
+                self.reflow_popup();
+                true
+            }
+            WM_SETCURSOR if hwnd == self.active_popup && l as u16 == HTCLIENT as u16 => {
+                if self.set_geometry_cursor(hwnd) {
+                    return Some(1);
+                }
+                false
+            }
             WM_CTLCOLOREDIT if l as HWND == self.edit => {
-                let theme = Palette::for_theme(&self.prefs.theme);
+                let theme = Palette::for_theme(self.prefs.theme);
                 unsafe {
                     SetTextColor(w as HDC, color_ref(theme.text));
                     SetBkColor(w as HDC, color_ref(theme.panel));
@@ -831,6 +859,10 @@ impl App {
             }
             WM_MOUSEMOVE => {
                 let (x, y) = self.logical(l);
+                if self.window_drag.is_some() {
+                    self.move_window_drag(hwnd, x, y);
+                    return Some(0);
+                }
                 self.move_pointer_drag(x, y);
                 if matches!(self.drag, Some(PointerDrag::ScrollThumb { .. })) {
                     return Some(0);
@@ -864,11 +896,18 @@ impl App {
                 self.press_at(hwnd, x, y);
                 true
             }
-            WM_LBUTTONUP | WM_CANCELMODE => {
+            WM_LBUTTONUP => {
+                self.finish_window_drag(true, true);
+                self.end_pointer_drag(true);
+                true
+            }
+            WM_CANCELMODE => {
+                self.finish_window_drag(false, true);
                 self.end_pointer_drag(true);
                 true
             }
             WM_CAPTURECHANGED => {
+                self.finish_window_drag(false, false);
                 self.end_pointer_drag(false);
                 true
             }
@@ -1093,64 +1132,24 @@ impl App {
         }
     }
 
-    fn place(&mut self) {
-        unsafe {
-            let rect = self.tray.rect();
-            let mut cursor = POINT::default();
-            GetCursorPos(&mut cursor);
-            let monitor = rect.map_or_else(
-                || MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
-                |rect| MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST),
-            );
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(monitor, &mut info) == 0 {
-                return;
-            }
-            let work = info.rcWork;
-            let mut dpi_x = 96_u32;
-            let mut dpi_y = 96_u32;
-            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0 {
-                dpi_x = GetDpiForWindow(self.window).max(96);
-            }
-            let width = work.right - work.left;
-            let height = work.bottom - work.top;
-            let scale = (dpi_x as f32 / 96.)
-                .min((width - 20) as f32 / WIDTH as f32)
-                .min((height - 20) as f32 / HEIGHT as f32)
-                .max(0.55);
-            if (self.scale - scale).abs() > 0.002 {
-                self.scale = scale;
-                self.update_edit();
-                self.surface = None;
-            }
-            let margin = self.pixel(10.);
-            self.popup_limit = (
-                self.pixel(WIDTH as f32).min(width),
-                self.pixel(HEIGHT as f32).min(height),
-            );
-            self.popup_anchor = POINT {
-                x: work.right - margin,
-                y: work.bottom - margin,
-            };
-            self.position_popup(self.popup_limit);
-        }
-    }
-
     fn position_popup(&mut self, (width, height): (i32, i32)) -> bool {
-        if unsafe {
-            SetWindowPos(
-                self.window,
-                HWND_TOPMOST,
-                self.popup_anchor.x - width,
-                self.popup_anchor.y - height,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_NOCOPYBITS,
-            )
-        } == 0
+        let origin = self.popup_origin((width, height));
+        let mut current = RECT::default();
+        let positioned = unsafe { GetWindowRect(self.window, &mut current) } != 0
+            && (current.left, current.top, current.right, current.bottom)
+                == (origin.x, origin.y, origin.x + width, origin.y + height);
+        if !positioned
+            && unsafe {
+                SetWindowPos(
+                    self.window,
+                    HWND_TOPMOST,
+                    origin.x,
+                    origin.y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                )
+            } == 0
         {
             return false;
         }
@@ -1225,13 +1224,10 @@ impl App {
             return false;
         }
         let radius = self.pixel(POPUP_RADIUS).max(1);
-        let border = Palette::for_theme(&self.prefs.theme).popup_border();
+        let border = Palette::for_theme(self.prefs.theme).popup_border();
+        let origin = self.popup_origin((width, height));
         let surface = self.surface.as_mut().unwrap();
         surface.finish_layer(width, radius, border, refresh_frame);
-        let origin = POINT {
-            x: self.popup_anchor.x - width,
-            y: self.popup_anchor.y - height,
-        };
         let size = SIZE {
             cx: width,
             cy: height,
@@ -1300,6 +1296,7 @@ impl App {
             if !self.present_layered_popup(true) {
                 self.prefs.station_list_collapsed = false;
                 self.reset_panel_resize();
+                self.restore_popup_layout();
                 self.present_full_popup();
                 self.show_edit();
             }
@@ -1309,7 +1306,7 @@ impl App {
     }
 
     fn present_full_popup(&mut self) {
-        self.popup_extent = self.popup_limit;
+        self.position_popup(self.popup_limit);
         let (width, height) = self.popup_limit;
         let prepared = self.render_surface(width, height);
         let switching = self.active_popup != self.window;
@@ -1317,7 +1314,7 @@ impl App {
         if switching {
             unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
         }
-        let background = color_ref(Palette::for_theme(&self.prefs.theme).window);
+        let background = color_ref(Palette::for_theme(self.prefs.theme).window);
         let (presented, _) = self.present_opening_cover(prepared, background, false);
         if cloaked {
             if presented {
@@ -1350,7 +1347,7 @@ impl App {
         {
             probe.begin(opening);
         }
-        self.place();
+        self.restore_popup_layout();
         let animations_allowed =
             self.report
                 .as_ref()
@@ -1386,10 +1383,12 @@ impl App {
             self.intro = None;
             self.prefs.station_list_collapsed = false;
             self.reset_panel_resize();
+            self.restore_popup_layout();
         }
         self.active_popup = self.window;
+        self.position_popup(self.popup_limit);
         let play_intro = animate && self.set_cloak(true);
-        let background = color_ref(Palette::for_theme(&self.prefs.theme).window);
+        let background = color_ref(Palette::for_theme(self.prefs.theme).window);
         self.start_opening_frame(play_intro);
         let prepared = play_intro && self.render_client();
         // A hidden tray window can still have its previous pixels in the compositor.
@@ -1463,6 +1462,7 @@ impl App {
             self.quit();
             return;
         }
+        self.finish_window_drag(false, true);
         self.visible = false;
         self.wheel_remainder = 0;
         self.reset_panel_resize();
@@ -1498,7 +1498,7 @@ impl App {
     }
 
     fn update_edit(&mut self) {
-        let palette = Palette::for_theme(&self.prefs.theme);
+        let palette = Palette::for_theme(self.prefs.theme);
         let family = wide("Segoe UI");
         let text = wide(label("Search by name or frequency", &self.prefs.language));
         unsafe {
@@ -1564,7 +1564,10 @@ impl App {
             self.end_intro();
             return;
         }
-        let Some(action) = self.at(x, y) else { return };
+        let Some(action) = self.at(x, y) else {
+            self.begin_window_drag(hwnd, x, y);
+            return;
+        };
         self.focus = None;
         if self.report.is_none() && action != Action::Search {
             unsafe { SetFocus(hwnd) };
@@ -1614,6 +1617,7 @@ impl App {
         if page == self.page {
             return;
         }
+        self.finish_window_drag(false, true);
         self.page = page;
         self.end_pointer_drag(true);
         self.wheel_remainder = 0;
@@ -1627,6 +1631,7 @@ impl App {
         self.top = 0;
         self.relist(page == Page::Player);
         if self.visible && self.uses_layered_popup() != (self.active_popup == self.compact_window) {
+            self.restore_popup_layout();
             self.present_panel_resize();
         }
         self.show_edit();
@@ -1700,6 +1705,7 @@ impl App {
             }
             return;
         }
+        self.finish_window_drag(false, true);
         self.prefs.station_list_collapsed = collapsed;
         self.save_later();
         self.hot = None;
@@ -1747,6 +1753,7 @@ impl App {
         let focus_search = self.search_after_resize;
         self.reset_panel_resize();
         if self.visible {
+            self.restore_popup_layout();
             self.present_panel_resize();
             self.show_edit();
             if focus_search {
@@ -1970,7 +1977,7 @@ impl App {
                 self.save_later();
             }
             Action::Theme(theme) => {
-                self.prefs.theme = theme.into();
+                self.prefs.theme = theme;
                 self.update_edit();
                 self.save_later();
             }
@@ -2049,6 +2056,10 @@ impl App {
     }
 
     fn key(&mut self, key: u16, from_edit: bool) -> bool {
+        if key == VK_ESCAPE && self.window_drag.is_some() {
+            self.finish_window_drag(false, true);
+            return true;
+        }
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
         let control = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
         if key == b'F' as u16 && control {
@@ -2501,7 +2512,7 @@ impl App {
     }
 
     fn save_later(&self) {
-        if self.report.is_none() {
+        if self.can_save_preferences() {
             unsafe {
                 SetTimer(self.window, SAVE_TIMER, 330, None);
             }
@@ -2512,7 +2523,7 @@ impl App {
         unsafe {
             KillTimer(self.window, SAVE_TIMER);
         }
-        if self.report.is_some() {
+        if !self.can_save_preferences() {
             return;
         }
         let failed = self.prefs.save(&self.settings).is_err();
@@ -2520,6 +2531,12 @@ impl App {
             self.save_failed = failed;
             self.mark_dirty();
         }
+    }
+
+    fn can_save_preferences(&self) -> bool {
+        self.report
+            .as_ref()
+            .is_none_or(|report| report.persist_preferences)
     }
 
     fn tray_event(&mut self, code: u32) {
@@ -3154,6 +3171,7 @@ struct Diagnostics {
     path: PathBuf,
     opening_probe: Option<OpeningProbe>,
     preferences: Option<PathBuf>,
+    persist_preferences: bool,
     reduce_motion: bool,
     initial_splash: bool,
     start: Instant,
@@ -3179,6 +3197,7 @@ impl Diagnostics {
             path,
             opening_probe: None,
             preferences: None,
+            persist_preferences: false,
             reduce_motion: false,
             initial_splash: false,
             start: Instant::now(),
@@ -3274,13 +3293,8 @@ fn capture(arguments: &[OsString]) -> Result<()> {
         )
     };
     if let Some(theme) = arguments.get(2) {
-        let theme = unicode(theme)?;
-        ensure!(
-            matches!(theme, "graphite" | "amber"),
-            "Unknown screenshot theme"
-        );
-        prefs.theme = theme.to_owned();
-        if theme == "amber" {
+        prefs.theme = Theme::parse(unicode(theme)?).context("Unknown screenshot theme")?;
+        if prefs.theme == Theme::Amber {
             prefs.visualization = "waveform".into();
         }
     }
@@ -3347,7 +3361,7 @@ fn capture(arguments: &[OsString]) -> Result<()> {
         surface.finish_layer(
             width as i32,
             POPUP_RADIUS as i32,
-            Palette::for_theme(&prefs.theme).popup_border(),
+            Palette::for_theme(prefs.theme).popup_border(),
             true,
         );
     }

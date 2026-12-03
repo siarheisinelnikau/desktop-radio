@@ -143,7 +143,9 @@ fn normalize(text: &str) -> String {
 #[serde(default, rename_all = "camelCase")]
 pub struct Preferences {
     pub language: String,
-    pub theme: String,
+    pub theme: Theme,
+    pub main_window: Option<crate::placement::WindowPlacement>,
+    pub compact_window: Option<crate::placement::WindowPlacement>,
     pub visualization: String,
     pub smooth_visualization: bool,
     pub show_splash_on_launch: bool,
@@ -163,6 +165,35 @@ pub struct Preferences {
     pub hidden_groups: HashSet<String>,
     pub order: HashMap<String, Vec<String>>,
     pub unavailable: HashMap<String, UnavailableAt>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Light,
+    Amber,
+    #[default]
+    #[serde(rename = "graphite", alias = "dark", other)]
+    Dark,
+}
+
+impl Theme {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "dark" | "graphite" => Self::Dark,
+            "light" => Self::Light,
+            "amber" => Self::Amber,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Amber => "amber",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -248,7 +279,9 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             language: "en".into(),
-            theme: "graphite".into(),
+            theme: Theme::Dark,
+            main_window: None,
+            compact_window: None,
             visualization: "spectrum".into(),
             smooth_visualization: true,
             show_splash_on_launch: true,

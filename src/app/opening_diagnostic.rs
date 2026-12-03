@@ -5,6 +5,8 @@ use std::io::{BufWriter, Write};
 
 const MAX_RECORDING_BYTES: usize = 256 * 1024 * 1024;
 const MAX_RECORDING_FRAMES: usize = 120;
+// The production callback routes by LPARAM; WPARAM tags app-owned test input.
+pub(super) const TRAY_PROBE_TAG: WPARAM = 0x4452_5447;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -15,6 +17,9 @@ struct Scenario {
     reduced_motion: bool,
     skip: Option<Skip>,
     record: Option<RecordedOpening>,
+    select_theme: Option<Theme>,
+    move_panel: Option<[i16; 2]>,
+    resize_panel: Option<[i16; 2]>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -61,6 +66,12 @@ impl OpeningProbe {
         self.scenario.reduced_motion
     }
 
+    pub(super) fn edits_preferences(&self) -> bool {
+        self.scenario.select_theme.is_some()
+            || self.scenario.move_panel.is_some()
+            || self.scenario.resize_panel.is_some()
+    }
+
     pub(super) fn set_timer(window: HWND, milliseconds: u32) {
         if unsafe { SetTimer(window, DIAG_TIMER, milliseconds, None) } == 0 {
             unsafe { PostQuitMessage(1) };
@@ -68,11 +79,13 @@ impl OpeningProbe {
     }
 
     pub(super) fn begin(&mut self, opening: Opening) {
-        if matches!(
-            (&self.scenario.record, opening),
-            (Some(RecordedOpening::Launch), Opening::Launch)
-                | (Some(RecordedOpening::Tray), Opening::Tray)
-        ) {
+        if self.recording.is_none()
+            && matches!(
+                (&self.scenario.record, opening),
+                (Some(RecordedOpening::Launch), Opening::Launch)
+                    | (Some(RecordedOpening::Tray), Opening::Tray)
+            )
+        {
             self.recording = Some(Recording::default());
         }
     }
@@ -101,12 +114,7 @@ impl OpeningProbe {
         } else {
             code
         };
-        post(
-            app.window,
-            TRAY,
-            usize::from(!app.tray.version_4),
-            payload as LPARAM,
-        );
+        post(app.window, TRAY, TRAY_PROBE_TAG, payload as LPARAM);
     }
 
     pub(super) fn step(mut self, app: &mut App) -> Option<Self> {
@@ -119,7 +127,17 @@ impl OpeningProbe {
             "opened",
             "open settled",
             "Open while visible",
+            "after edit",
+            "rehidden",
+            "restored after edit",
         ][self.phase];
+        let mut window = RECT::default();
+        let bounds = (unsafe { GetWindowRect(app.active_popup, &mut window) } != 0).then_some([
+            window.left,
+            window.top,
+            window.right,
+            window.bottom,
+        ]);
         self.samples.push(json!({
             "state": state,
             "page": format!("{:?}", app.page),
@@ -128,6 +146,8 @@ impl OpeningProbe {
             "full_visible": unsafe { IsWindowVisible(app.window) } != 0,
             "compact_visible": unsafe { IsWindowVisible(app.compact_window) } != 0,
             "interactive": app.visible && app.intro.is_none() && !app.hits.is_empty(),
+            "bounds": bounds, "theme": app.prefs.theme.name(),
+            "main_window": app.prefs.main_window, "compact_window": app.prefs.compact_window,
         }));
         let settle = if self.scenario.settle { 5500 } else { 150 };
         let delay = match self.phase {
@@ -160,6 +180,35 @@ impl OpeningProbe {
             5 => {
                 self.post_open(app, true);
                 250
+            }
+            6 if self.edits_preferences() => {
+                if let Some(theme) = self.scenario.select_theme
+                    && let Some(hit) = app
+                        .hits
+                        .iter()
+                        .find(|hit| hit.action == Action::Theme(theme))
+                {
+                    let (x, y) = hit.area.center();
+                    post_pointer(app.active_popup, WM_LBUTTONDOWN, app.pixel(x), app.pixel(y));
+                }
+                if let Some([dx, dy]) = self.scenario.move_panel {
+                    let x = app.popup_extent.0 / 2;
+                    post_drag(app.active_popup, (x, app.pixel(8.)), (dx, dy));
+                }
+                if let Some([dx, dy]) = self.scenario.resize_panel {
+                    let inset = app.pixel(9.);
+                    let (width, height) = app.popup_extent;
+                    post_drag(app.active_popup, (width - inset, height - inset), (dx, dy));
+                }
+                750
+            }
+            7 => {
+                post(app.active_popup, WM_CLOSE, 0, 0);
+                250
+            }
+            8 => {
+                self.post_open(app, self.scenario.menu);
+                1900
             }
             _ => {
                 let result = self.save(app);
@@ -201,6 +250,17 @@ fn post(window: HWND, message: u32, w: WPARAM, l: LPARAM) {
     if unsafe { PostMessageW(window, message, w, l) } == 0 {
         unsafe { PostQuitMessage(1) };
     }
+}
+
+fn post_pointer(window: HWND, message: u32, x: i32, y: i32) {
+    let coordinate = (u32::from(y as u16) << 16) | u32::from(x as u16);
+    post(window, message, 0, coordinate as LPARAM);
+}
+
+fn post_drag(window: HWND, (x, y): (i32, i32), (dx, dy): (i16, i16)) {
+    post_pointer(window, WM_LBUTTONDOWN, x, y);
+    post_pointer(window, WM_MOUSEMOVE, x + i32::from(dx), y + i32::from(dy));
+    post(window, WM_LBUTTONUP, 0, 0);
 }
 
 #[derive(Default)]

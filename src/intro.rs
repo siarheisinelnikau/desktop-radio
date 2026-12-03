@@ -277,7 +277,13 @@ impl Scene {
         glow(
             canvas,
             shadow,
-            [(0., alpha(rgb(0), 0.65 * opacity)), (1., 0)],
+            [
+                (
+                    0.,
+                    alpha(rgb(0), if p.is_light { 0.22 } else { 0.65 } * opacity),
+                ),
+                (1., 0),
+            ],
         );
         let sy = MAST_SCALE * (0.91 + 0.09 * self.reveal);
         let sx = sy * (0.90 + 0.10 * self.reveal);
@@ -286,10 +292,18 @@ impl Scene {
             TOP + (MAST_HEIGHT - 102. * sy) * 0.5 + 6. * (1. - self.reveal),
         );
         let steel = mix(p.muted, p.outline, 0.30);
-        let metal = Metal {
-            dark: mix(mix(steel, p.window, 0.78), p.accent, 0.12),
-            body: mix(steel, p.window, 0.32),
-            light: mix(steel, WHITE, 0.86),
+        let metal = if p.is_light {
+            Metal {
+                dark: mix(p.text, p.accent, 0.25),
+                body: mix(p.muted, p.accent, 0.30),
+                light: mix(p.accent, p.window, 0.48),
+            }
+        } else {
+            Metal {
+                dark: mix(mix(steel, p.window, 0.78), p.accent, 0.12),
+                body: mix(steel, p.window, 0.32),
+                light: mix(steel, WHITE, 0.86),
+            }
         };
         canvas.transformed(origin, (sx, sy), (0., 0.), |canvas| {
             draw_waves(canvas, t, &metal, p.accent, out);

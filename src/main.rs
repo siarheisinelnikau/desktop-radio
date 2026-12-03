@@ -10,6 +10,7 @@ mod intro;
 mod media;
 mod meter;
 mod model;
+mod placement;
 mod strings;
 mod ui;
 mod updates;

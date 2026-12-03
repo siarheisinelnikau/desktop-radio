@@ -21,6 +21,7 @@ pub fn lookup(english: &str, language: &str) -> Option<&'static str> {
         "Choose a station" => ("Выберите станцию", "Станцияны таңдаңыз"),
         "Close panel" => ("Закрыть панель", "Панельді жабу"),
         "Connecting…" => ("Подключение…", "Қосылуда…"),
+        "Dark" => ("Тёмная", "Қараңғы"),
         "Could not check for updates." => (
             "Не удалось проверить обновления.",
             "Жаңартуларды тексеру мүмкін болмады.",
@@ -49,7 +50,6 @@ pub fn lookup(english: &str, language: &str) -> Option<&'static str> {
         "Favorites" => ("Избранное", "Таңдаулы"),
         "General settings" => ("Общие настройки", "Жалпы баптаулар"),
         "Go back" => ("Назад", "Артқа"),
-        "Graphite" => ("Графит", "Графит"),
         "Hide station list" => ("Свернуть список станций", "Станциялар тізімін жию"),
         "Hide recently unavailable stations" => (
             "Скрывать недавно недоступные станции",
@@ -58,6 +58,7 @@ pub fn lookup(english: &str, language: &str) -> Option<&'static str> {
         "Installing…" => ("Установка…", "Орнатылуда…"),
         "Kazakhstan" => ("Казахстан", "Қазақстан"),
         "Language" => ("Язык", "Тіл"),
+        "Light" => ("Светлая", "Жарық"),
         "Manage stations" => ("Управление станциями", "Станцияларды басқару"),
         "Move down" => ("Ниже", "Төмен"),
         "Move up" => ("Выше", "Жоғары"),

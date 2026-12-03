@@ -1,12 +1,14 @@
 use crate::{
     audio::Status,
     canvas::{Align, Area, Canvas, Color, alpha, blend, rgb},
-    model::{Catalog, FAVORITES, FREQUENCIES, GROUPS, Preferences, group_name, label},
+    model::{Catalog, FAVORITES, FREQUENCIES, GROUPS, Preferences, Theme, group_name, label},
 };
 
 pub const WIDTH: i32 = 720;
 pub const COMPACT_WIDTH: i32 = 310;
 pub const HEIGHT: i32 = 570;
+pub const HEADER_HEIGHT: f32 = 72.;
+pub const RESIZE_GRIP: f32 = 18.;
 pub const EDIT: Area = Area::new(347., 141., 333., 21.);
 pub const LIST: Area = Area::new(307., 132., 390., 404.);
 pub const MANAGE_LIST: Area = Area::new(22., 195., 675., 340.);
@@ -82,7 +84,7 @@ pub enum Action {
     Band(usize),
     ResetBands,
     Language(&'static str),
-    Theme(&'static str),
+    Theme(Theme),
     Meter(&'static str),
     Toggle(Toggle),
     Visibility(usize),
@@ -166,10 +168,26 @@ pub struct Palette {
     pub accent_ink: Color,
     pub accent_panel: Color,
     pub hero_top: Color,
+    pub is_light: bool,
 }
 
 impl Palette {
-    pub fn for_theme(theme: &str) -> Self {
+    pub fn for_theme(theme: Theme) -> Self {
+        if theme == Theme::Light {
+            return Self {
+                window: rgb(0xf1f5fb),
+                panel: rgb(0xffffff),
+                raised: rgb(0xe6eef9),
+                outline: rgb(0xbdccdf),
+                text: rgb(0x192c46),
+                muted: rgb(0x4c607b),
+                accent: rgb(0x275ca1),
+                accent_ink: rgb(0xffffff),
+                accent_panel: rgb(0xd9e8fb),
+                hero_top: rgb(0xe3effb),
+                is_light: true,
+            };
+        }
         let mut palette = Self {
             window: rgb(0x10151e),
             panel: rgb(0x182130),
@@ -181,8 +199,9 @@ impl Palette {
             accent_ink: rgb(0x162b4d),
             accent_panel: rgb(0x253a5a),
             hero_top: rgb(0x24344d),
+            is_light: false,
         };
-        if theme == "amber" {
+        if theme == Theme::Amber {
             palette.accent = rgb(0xf6cf80);
             palette.accent_ink = rgb(0x352407);
             palette.accent_panel = rgb(0x463623);
@@ -238,7 +257,7 @@ fn hero_background(canvas: &Canvas, p: Palette) {
 }
 
 pub fn redraw_meter(canvas: &mut Canvas, view: &View<'_>) {
-    let palette = Palette::for_theme(&view.prefs.theme);
+    let palette = Palette::for_theme(view.prefs.theme);
     canvas.clipped(METER_REDRAW, |canvas| {
         hero_background(canvas, palette);
         Draw {
@@ -252,7 +271,7 @@ pub fn redraw_meter(canvas: &mut Canvas, view: &View<'_>) {
 }
 
 pub fn render(canvas: &mut Canvas, view: &View<'_>) -> Vec<Hit> {
-    let palette = Palette::for_theme(&view.prefs.theme);
+    let palette = Palette::for_theme(view.prefs.theme);
     if let Some(frame) = view.intro {
         let scene = crate::intro::Scene::new(frame, view.width);
         if let Some((pivot, scale)) = scene.content() {
@@ -296,6 +315,14 @@ fn draw_page(canvas: &mut Canvas, view: &View<'_>, palette: Palette) -> Vec<Hit>
         && [view.hot, view.focus].contains(&Some(Action::ToggleStationList))
     {
         surface.station_list_hint();
+    }
+    for offset in [6., 11.] {
+        surface.canvas.line(
+            (view.width - offset - 6., HEIGHT as f32 - 6.),
+            (view.width - 6., HEIGHT as f32 - offset - 6.),
+            palette.muted,
+            1.,
+        );
     }
     surface.hits
 }
@@ -378,6 +405,9 @@ impl Draw<'_, '_> {
         let p = self.palette;
         let back = self.view.page != Page::Player;
         let right = self.view.width - 22.;
+        let center = self.view.width / 2.;
+        self.canvas
+            .line((center - 8., 8.), (center + 8., 8.), p.muted, 2.);
         let title = match self.view.page {
             Page::Player => "Desktop Radio",
             Page::Equalizer => self.tr("Equalizer"),
@@ -427,7 +457,8 @@ impl Draw<'_, '_> {
             Icon::Close,
             false,
         );
-        self.canvas.line((22., 72.), (right, 72.), p.outline, 1.);
+        self.canvas
+            .line((22., HEADER_HEIGHT), (right, HEADER_HEIGHT), p.outline, 1.);
     }
 
     fn station_list_hint(&mut self) {
@@ -1110,10 +1141,11 @@ impl Draw<'_, '_> {
             225.,
             self.tr("Theme"),
             &[
-                (self.tr("Graphite"), "graphite", Action::Theme("graphite")),
-                (self.tr("Amber"), "amber", Action::Theme("amber")),
+                (self.tr("Dark"), "dark", Action::Theme(Theme::Dark)),
+                (self.tr("Light"), "light", Action::Theme(Theme::Light)),
+                (self.tr("Amber"), "amber", Action::Theme(Theme::Amber)),
             ],
-            &prefs.theme,
+            prefs.theme.name(),
         );
         self.segment_settings(
             306.,
