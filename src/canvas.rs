@@ -214,13 +214,17 @@ impl Surface {
         }
     }
 
-    pub fn png(&self, path: &Path, layered: bool) -> Result<()> {
+    pub fn dib_pixels(&self) -> &[u8] {
+        // SAFETY: this live, top-down 32-bit DIB owns width * height * 4 bytes.
+        // Flush pending GDI draws before reading the pixels on the UI thread.
         unsafe {
             GdiFlush();
-        }
-        let source = unsafe {
             std::slice::from_raw_parts(self.pixels, (self.width * self.height * 4) as usize)
-        };
+        }
+    }
+
+    pub fn png(&self, path: &Path, layered: bool) -> Result<()> {
+        let source = self.dib_pixels();
         let mut pixels = Vec::with_capacity(source.len() / 4 * if layered { 4 } else { 3 });
         for bgra in source.chunks_exact(4) {
             if layered {

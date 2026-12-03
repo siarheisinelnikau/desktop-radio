@@ -1,5 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod opening_diagnostic;
+
 use crate::{
     audio::{self, Engine, Signal, Status},
     canvas::{Area, Canvas, GdiPlus, Surface},
@@ -16,6 +18,7 @@ use crate::{
     updates::{self, Check, Release},
 };
 use anyhow::{Context, Result, bail, ensure};
+use opening_diagnostic::OpeningProbe;
 use std::{
     cell::RefCell,
     ffi::{OsString, c_void},
@@ -123,6 +126,25 @@ pub fn run() -> Result<()> {
             report.measure_layout = true;
             run_window(Some(report), None)
         }
+        ("--diagnose-opening", 5) => {
+            let reason = match unicode(&arguments[3])? {
+                "launch" => StartupReason::Launch,
+                "autostart" => StartupReason::Autostart,
+                _ => bail!("Unknown startup reason"),
+            };
+            let mut report = Diagnostics::new(PathBuf::from(&arguments[1]));
+            report.preferences = Some(PathBuf::from(&arguments[2]));
+            let probe = OpeningProbe::load(Path::new(&arguments[4]))?;
+            report.reduce_motion = probe.reduce_motion();
+            report.opening_probe = Some(probe);
+            run_window(
+                Some(report),
+                Some(Startup {
+                    instance: None,
+                    reason,
+                }),
+            )
+        }
         ("--diagnose-meter", 4..=5) => {
             let mode = unicode(&arguments[3])?;
             ensure!(
@@ -166,17 +188,28 @@ fn run_normal(autostart: bool, update_restart: Option<(&str, bool)>) -> Result<(
     run_window(
         None,
         Some(Startup {
-            instance: &instance,
-            update_failed: update_restart.is_some_and(|(_, failed)| failed),
-            autostart,
+            instance: Some(&instance),
+            reason: match update_restart {
+                Some((_, true)) => StartupReason::UpdateFailed,
+                Some((_, false)) => StartupReason::UpdateComplete,
+                None if autostart => StartupReason::Autostart,
+                None => StartupReason::Launch,
+            },
         }),
     )
 }
 
 struct Startup<'a> {
-    instance: &'a Instance,
-    update_failed: bool,
-    autostart: bool,
+    instance: Option<&'a Instance>,
+    reason: StartupReason,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupReason {
+    Launch,
+    Autostart,
+    UpdateComplete,
+    UpdateFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,13 +220,12 @@ enum Opening {
 }
 
 impl Opening {
-    fn at_startup(autostart: bool, tray_registered: bool, update_failed: bool) -> Option<Self> {
-        if update_failed {
-            Some(Self::Immediate)
-        } else if !autostart && !tray_registered {
-            Some(Self::Launch)
-        } else {
-            None
+    fn at_startup(reason: StartupReason, tray_registered: bool) -> Option<Self> {
+        match reason {
+            StartupReason::Launch => Some(Self::Launch),
+            StartupReason::UpdateFailed => Some(Self::Immediate),
+            StartupReason::UpdateComplete if !tray_registered => Some(Self::Launch),
+            StartupReason::UpdateComplete | StartupReason::Autostart => None,
         }
     }
 
@@ -207,17 +239,28 @@ impl Opening {
 }
 
 #[test]
-fn quiet_start_does_not_open_a_window() {
-    assert_eq!(Opening::at_startup(true, true, false), None);
-    assert_eq!(Opening::at_startup(true, false, false), None);
-    assert_eq!(Opening::at_startup(false, true, false), None);
+fn explicit_start_opens_player_even_with_tray() {
+    for tray_registered in [false, true] {
+        assert_eq!(
+            Opening::at_startup(StartupReason::Launch, tray_registered),
+            Some(Opening::Launch)
+        );
+        assert_eq!(
+            Opening::at_startup(StartupReason::Autostart, tray_registered),
+            None
+        );
+        assert_eq!(
+            Opening::at_startup(StartupReason::UpdateFailed, tray_registered),
+            Some(Opening::Immediate)
+        );
+    }
     assert_eq!(
-        Opening::at_startup(false, false, false),
-        Some(Opening::Launch)
+        Opening::at_startup(StartupReason::UpdateComplete, true),
+        None
     );
     assert_eq!(
-        Opening::at_startup(false, true, true),
-        Some(Opening::Immediate)
+        Opening::at_startup(StartupReason::UpdateComplete, false),
+        Some(Opening::Launch)
     );
 }
 
@@ -237,19 +280,46 @@ fn run_window(report: Option<Diagnostics>, startup: Option<Startup<'_>>) -> Resu
             return Err(error);
         }
     };
-    if startup.as_ref().is_some_and(|startup| startup.autostart) && !app.prefs.start_with_windows {
+    if startup
+        .as_ref()
+        .is_some_and(|startup| startup.reason == StartupReason::Autostart)
+        && !app.prefs.start_with_windows
+    {
         return Ok(());
     }
     if startup
         .as_ref()
-        .is_some_and(|startup| startup.update_failed)
+        .is_some_and(|startup| startup.reason == StartupReason::UpdateFailed)
     {
         app.update = UpdateDisplay::InstallFailed;
         app.set_page(Page::Settings);
     }
     APP.with(|state| *state.borrow_mut() = Some(app));
     with_app(|app| {
-        if diagnostic {
+        if let Some(startup) = &startup {
+            if !diagnostic {
+                if startup.reason != StartupReason::Autostart {
+                    app.startup_failed = set_windows_startup(app.prefs.start_with_windows).is_err();
+                }
+                if app.prefs.play_on_startup
+                    && let Some(index) = app.current
+                {
+                    app.tune(index);
+                }
+                if app.prefs.check_updates_on_startup
+                    && startup.reason != StartupReason::UpdateFailed
+                {
+                    app.check_update(false);
+                }
+            }
+            if let Some(opening) = Opening::at_startup(startup.reason, app.tray.registered) {
+                app.show(opening);
+            }
+            if let Some(report) = &mut app.report {
+                report.initial_splash = app.intro.is_some();
+                OpeningProbe::set_timer(window, 2500);
+            }
+        } else if diagnostic {
             let skip_initial_intro = app
                 .report
                 .as_ref()
@@ -270,29 +340,10 @@ fn run_window(report: Option<Diagnostics>, startup: Option<Startup<'_>>) -> Resu
                     None,
                 );
             }
-        } else if let Some(startup) = &startup {
-            if !startup.autostart {
-                app.startup_failed = set_windows_startup(app.prefs.start_with_windows).is_err();
-            }
-            if app.prefs.play_on_startup {
-                if let Some(index) = app.current {
-                    app.tune(index);
-                }
-            }
-            if app.prefs.check_updates_on_startup && !startup.update_failed {
-                app.check_update(false);
-            }
-            if let Some(opening) = Opening::at_startup(
-                startup.autostart,
-                app.tray.registered,
-                startup.update_failed,
-            ) {
-                app.show(opening);
-            }
         }
     });
-    if let Some(startup) = startup
-        && let Err(error) = startup.instance.mark_ready()
+    if let Some(instance) = startup.and_then(|startup| startup.instance)
+        && let Err(error) = instance.mark_ready()
     {
         APP.with(|state| state.borrow_mut().take());
         return Err(error);
@@ -543,7 +594,11 @@ impl App {
             Preferences::load(&settings)
         };
         let catalog = Catalog::load();
-        if diagnostic {
+        if diagnostic
+            && report
+                .as_ref()
+                .is_none_or(|report| report.opening_probe.is_none())
+        {
             apply_fixture(&mut prefs);
         }
         if let Some((_, mode)) = report
@@ -652,7 +707,10 @@ impl App {
     }
 
     fn message(&mut self, hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
-        if self.report.is_some()
+        if self
+            .report
+            .as_ref()
+            .is_some_and(|report| report.opening_probe.is_none())
             && matches!(
                 message,
                 TRAY | WM_CLOSE
@@ -707,6 +765,13 @@ impl App {
                 true
             }
             TRAY => {
+                if let Some(probe) = self
+                    .report
+                    .as_mut()
+                    .and_then(|report| report.opening_probe.as_mut())
+                {
+                    probe.on_tray_callback(l);
+                }
                 self.tray_event(l as u32 & 0xffff);
                 true
             }
@@ -859,6 +924,7 @@ impl App {
             {
                 self.presents += 1;
                 self.record_intro_handoff();
+                self.record_opening_probe_frame();
                 if meter_only {
                     if let Some(report) = &mut self.report {
                         report
@@ -1197,6 +1263,7 @@ impl App {
         self.choose_visible_popup(self.compact_window);
         self.record_intro_handoff();
         self.record_popup_frame(measure, meter_only);
+        self.record_opening_probe_frame();
         true
     }
 
@@ -1276,13 +1343,22 @@ impl App {
             }
             return;
         }
-        self.place();
-        let animations_allowed = self
+        if let Some(probe) = self
             .report
-            .as_ref()
-            .map_or_else(client_animations_enabled, |report| !report.reduce_motion);
-        let animate =
-            self.page == Page::Player && opening.splash_enabled(&self.prefs) && animations_allowed;
+            .as_mut()
+            .and_then(|report| report.opening_probe.as_mut())
+        {
+            probe.begin(opening);
+        }
+        self.place();
+        let animations_allowed =
+            self.report
+                .as_ref()
+                .map_or_else(client_animations_enabled, |report| {
+                    !report.reduce_motion
+                        && (report.opening_probe.is_none() || client_animations_enabled())
+                });
+        let animate = opening.splash_enabled(&self.prefs) && animations_allowed;
         if self.uses_layered_popup() {
             self.visible = true;
             self.start_opening_frame(animate);
@@ -1373,6 +1449,7 @@ impl App {
         if let Some(report) = &mut self.report {
             report.intro_start = Some((start, cpu_milliseconds(), self.renders));
         }
+        self.record_opening_probe_frame();
         if unsafe { SetTimer(self.window, INTRO_TIMER, FRAME_MS, None) } == 0 {
             self.end_intro();
         }
@@ -2500,17 +2577,26 @@ impl App {
                     wide(label(title, &self.prefs.language)).as_ptr(),
                 );
             }
-            GetCursorPos(&mut point);
-            SetForegroundWindow(owner);
-            let action = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
-                0,
-                owner,
-                null(),
-            );
+            let choose_open = self
+                .report
+                .as_mut()
+                .and_then(|report| report.opening_probe.as_mut())
+                .is_some_and(OpeningProbe::take_menu_selection);
+            let action = if choose_open {
+                1
+            } else {
+                GetCursorPos(&mut point);
+                SetForegroundWindow(owner);
+                TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                    point.x,
+                    point.y,
+                    0,
+                    owner,
+                    null(),
+                )
+            };
             DestroyMenu(menu);
             PostMessageW(owner, WM_NULL, 0, 0);
             if action != 6 {
@@ -2542,6 +2628,14 @@ impl App {
     }
 
     fn diagnose(&mut self) {
+        if let Some(probe) = self
+            .report
+            .as_mut()
+            .and_then(|report| report.opening_probe.take())
+        {
+            self.report.as_mut().unwrap().opening_probe = probe.step(self);
+            return;
+        }
         if self
             .report
             .as_ref()
@@ -3058,6 +3152,7 @@ fn copy_wide(destination: &mut [u16], text: &str) {
 
 struct Diagnostics {
     path: PathBuf,
+    opening_probe: Option<OpeningProbe>,
     preferences: Option<PathBuf>,
     reduce_motion: bool,
     initial_splash: bool,
@@ -3082,6 +3177,7 @@ impl Diagnostics {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
+            opening_probe: None,
             preferences: None,
             reduce_motion: false,
             initial_splash: false,
