@@ -1,3 +1,4 @@
+use crate::placement::{WindowAnchor, WindowPlacement};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -144,8 +145,10 @@ fn normalize(text: &str) -> String {
 pub struct Preferences {
     pub language: String,
     pub theme: Theme,
-    pub main_window: Option<crate::placement::WindowPlacement>,
-    pub compact_window: Option<crate::placement::WindowPlacement>,
+    pub main_window: Option<WindowPlacement>,
+    pub compact_window: Option<WindowPlacement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_anchor: Option<WindowAnchor>,
     pub visualization: String,
     pub smooth_visualization: bool,
     pub show_splash_on_launch: bool,
@@ -218,6 +221,20 @@ impl UnavailableAt {
 }
 
 impl Preferences {
+    pub fn remember_player_placement(
+        &mut self,
+        compact: bool,
+        placement: WindowPlacement,
+        anchor: WindowAnchor,
+    ) {
+        if compact {
+            self.compact_window = Some(placement);
+        } else {
+            self.main_window = Some(placement);
+        }
+        self.window_anchor = Some(anchor);
+    }
+
     pub fn visible(&self, id: &str, now: u64) -> bool {
         !self.hidden_stations.contains(id)
             && !(self.hide_unavailable
@@ -282,6 +299,7 @@ impl Default for Preferences {
             theme: Theme::Dark,
             main_window: None,
             compact_window: None,
+            window_anchor: None,
             visualization: "spectrum".into(),
             smooth_visualization: true,
             show_splash_on_launch: true,
@@ -309,6 +327,48 @@ impl Default for Preferences {
 mod tests {
     use super::*;
     use std::{fs, time::SystemTime};
+
+    #[test]
+    fn player_anchor_survives_reload_with_separate_zoom_levels() -> anyhow::Result<()> {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "desktop-radio-placement-{}-{timestamp}",
+            std::process::id()
+        ));
+        fs::create_dir(&folder)?;
+        let path = folder.join("settings.json");
+        let main = WindowPlacement {
+            x: 140,
+            y: 80,
+            zoom_percent: 110,
+        };
+        let compact = WindowPlacement {
+            x: -420,
+            y: 120,
+            zoom_percent: 90,
+        };
+        let legacy = Preferences {
+            main_window: Some(main),
+            ..Preferences::default()
+        };
+        legacy.save(&path)?;
+        let mut prefs = Preferences::load(&path);
+        assert_eq!(prefs.window_anchor, None);
+
+        let anchor = WindowAnchor {
+            right: -141,
+            top: 120,
+        };
+        prefs.remember_player_placement(true, compact, anchor);
+        prefs.save(&path)?;
+        let prefs = Preferences::load(&path);
+        assert_eq!(prefs.window_anchor, Some(anchor));
+        assert_eq!(prefs.compact_window, Some(compact));
+        assert_eq!(prefs.main_window, Some(main));
+        fs::remove_file(path)?;
+        fs::remove_dir(folder)?;
+        Ok(())
+    }
 
     #[test]
     fn splash_preferences_migrate_and_persist_independently() -> anyhow::Result<()> {

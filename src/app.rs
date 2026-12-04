@@ -1271,6 +1271,11 @@ impl App {
         if meter_only {
             report.meter_presents.push(now);
         }
+        if self.panel_resize.is_some()
+            && let Some(probe) = &mut report.opening_probe
+        {
+            probe.record_resize_frame(self.active_popup);
+        }
         if measure && report.measure_layout {
             let scale = self.scale;
             let pixel = |value: f32| (value * scale).round() as i32;
@@ -1724,6 +1729,7 @@ impl App {
         let target = player_width(collapsed);
         let animate = self.visible
             && self.page == Page::Player
+            && self.can_animate_panel_resize(collapsed)
             && (self.report.is_some() || client_animations_enabled())
             && self.pixel(self.player_width) != self.pixel(target);
         if animate && unsafe { SetTimer(self.window, PANEL_TIMER, FRAME_MS, None) } != 0 {

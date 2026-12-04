@@ -20,6 +20,7 @@ struct Scenario {
     select_theme: Option<Theme>,
     move_panel: Option<[i16; 2]>,
     resize_panel: Option<[i16; 2]>,
+    toggle_station_list: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -43,6 +44,7 @@ pub(super) struct OpeningProbe {
     choose_menu_open: bool,
     samples: Vec<Value>,
     callbacks: Vec<Value>,
+    resize_frames: Vec<[i32; 4]>,
     recording: Option<Recording>,
 }
 
@@ -58,6 +60,7 @@ impl OpeningProbe {
             choose_menu_open: false,
             samples: Vec::new(),
             callbacks: Vec::new(),
+            resize_frames: Vec::new(),
             recording: None,
         })
     }
@@ -70,6 +73,7 @@ impl OpeningProbe {
         self.scenario.select_theme.is_some()
             || self.scenario.move_panel.is_some()
             || self.scenario.resize_panel.is_some()
+            || self.scenario.toggle_station_list
     }
 
     pub(super) fn set_timer(window: HWND, milliseconds: u32) {
@@ -95,6 +99,14 @@ impl OpeningProbe {
             "code": payload as u32 & 0xffff,
             "menu_open": self.choose_menu_open,
         }));
+    }
+
+    pub(super) fn record_resize_frame(&mut self, window: HWND) {
+        let mut rect = RECT::default();
+        if self.scenario.toggle_station_list && unsafe { GetWindowRect(window, &mut rect) } != 0 {
+            self.resize_frames
+                .push([rect.left, rect.top, rect.right, rect.bottom]);
+        }
     }
 
     pub(super) fn take_menu_selection(&mut self) -> bool {
@@ -128,6 +140,7 @@ impl OpeningProbe {
             "open settled",
             "Open while visible",
             "after edit",
+            "after toggling the station list",
             "rehidden",
             "restored after edit",
         ][self.phase];
@@ -202,11 +215,16 @@ impl OpeningProbe {
                 }
                 750
             }
-            7 => {
+            7 if self.scenario.toggle_station_list => {
+                app.perform(Action::ToggleStationList, 0., 0.);
+                750
+            }
+            7 | 8 => {
+                self.phase = 8;
                 post(app.active_popup, WM_CLOSE, 0, 0);
                 250
             }
-            8 => {
+            9 => {
                 self.post_open(app, self.scenario.menu);
                 1900
             }
@@ -238,6 +256,7 @@ impl OpeningProbe {
             "launch_preference": app.prefs.show_splash_on_launch,
             "tray_preference": app.prefs.show_splash_from_tray,
             "samples": self.samples, "callbacks": self.callbacks,
+            "resize_frames": self.resize_frames,
             "intros": report.intros, "opening_frames": report.opening_frames, "video": video,
         });
         std::fs::write(&report.path, serde_json::to_vec_pretty(&result)?)?;

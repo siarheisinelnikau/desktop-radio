@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
+    Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect,
+    },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW},
@@ -13,7 +15,29 @@ const MIN_ZOOM: u16 = 80;
 const MAX_ZOOM: u16 = 160;
 const DPI_BASE: f32 = 96.;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WindowAnchor {
+    pub right: i32,
+    pub top: i32,
+}
+
+impl WindowAnchor {
+    pub fn from_origin(origin: POINT, width: i32) -> Self {
+        Self {
+            right: origin.x.saturating_add(width),
+            top: origin.y,
+        }
+    }
+
+    fn origin(self, width: i32) -> POINT {
+        POINT {
+            x: self.right.saturating_sub(width),
+            y: self.top,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowPlacement {
     pub x: i32,
@@ -41,15 +65,6 @@ impl WindowPlacement {
             y: self.y,
         }
     }
-
-    fn monitor_probe(self, (width, height): (i32, i32)) -> RECT {
-        RECT {
-            left: self.x,
-            top: self.y,
-            right: self.x.saturating_add(width),
-            bottom: self.y.saturating_add(height),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -58,30 +73,30 @@ pub struct Layout {
     dpi: u32,
     tray: Option<RECT>,
     saved: Option<WindowPlacement>,
+    anchor: Option<WindowAnchor>,
 }
 
 impl Layout {
     pub fn for_opening(
         saved: Option<WindowPlacement>,
+        anchor: Option<WindowAnchor>,
         tray: Option<RECT>,
         cursor: POINT,
-        logical: (i32, i32),
     ) -> Option<Self> {
-        let probe = saved
-            .map(|record| record.monitor_probe(logical))
-            .or(tray)
-            .unwrap_or(RECT {
-                left: cursor.x,
-                top: cursor.y,
-                right: cursor.x.saturating_add(1),
-                bottom: cursor.y.saturating_add(1),
-            });
-        // SAFETY: all probes and output structures are initialized for their Win32 API calls.
+        let screen_point = anchor
+            .map(|anchor| anchor.origin(1))
+            .or_else(|| saved.map(WindowPlacement::origin));
+        let monitor = unsafe {
+            match (screen_point, tray) {
+                (Some(point), _) => MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST),
+                (None, Some(tray)) => MonitorFromRect(&tray, MONITOR_DEFAULTTONEAREST),
+                (None, None) => MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+            }
+        };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let monitor = unsafe { MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST) };
         let mut dpi = 96;
         let mut dpi_y = 96;
         let work = if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
@@ -102,6 +117,7 @@ impl Layout {
             dpi,
             tray,
             saved,
+            anchor,
         })
     }
 
@@ -129,6 +145,7 @@ impl Layout {
     pub fn with_saved(self, saved: WindowPlacement) -> Self {
         Self {
             saved: Some(saved),
+            anchor: None,
             ..self
         }
     }
@@ -142,9 +159,12 @@ impl Layout {
     pub fn fitted_origin(self, (width, height): (i32, i32)) -> POINT {
         let right = (self.work.right - width).max(self.work.left);
         let bottom = (self.work.bottom - height).max(self.work.top);
-        let desired = self
-            .saved
-            .map_or_else(|| self.tray_origin(width, height), WindowPlacement::origin);
+        let desired = if let Some(anchor) = self.anchor {
+            anchor.origin(width)
+        } else {
+            self.saved
+                .map_or_else(|| self.tray_origin(width, height), WindowPlacement::origin)
+        };
         POINT {
             x: desired.x.clamp(self.work.left, right),
             y: desired.y.clamp(self.work.top, bottom),
@@ -189,6 +209,7 @@ mod tests {
             },
             dpi,
             saved: None,
+            anchor: None,
             tray: None,
         }
     }
@@ -241,5 +262,39 @@ mod tests {
         let origin = layout.fitted_origin((width, height));
         assert_eq!(origin.x + width, -90);
         assert_eq!(origin.y + height, 700);
+    }
+
+    #[test]
+    fn both_widths_align_to_the_right_edge_of_the_player() {
+        let layout = Layout {
+            anchor: Some(WindowAnchor {
+                right: -400,
+                top: 120,
+            }),
+            ..secondary(96)
+        };
+        for width in [310, 420, 720] {
+            let origin = layout.fitted_origin((width, 570));
+            assert_eq!((origin.x + width, origin.y), (-400, 120));
+        }
+    }
+
+    #[test]
+    fn expanding_at_the_left_edge_fits_without_changing_the_compact_position() {
+        let layout = Layout {
+            anchor: Some(WindowAnchor {
+                right: -1250,
+                top: 120,
+            }),
+            ..secondary(96)
+        };
+        let compact = (310, 570);
+        let full = (720, 570);
+        let before = layout.fitted_origin(compact);
+        let expanded = layout.fitted_origin(full);
+        let collapsed = layout.fitted_origin(compact);
+        assert_eq!((before.x, before.y), (-1560, 120));
+        assert_eq!((expanded.x, expanded.y), (-1600, 120));
+        assert_eq!((collapsed.x, collapsed.y), (before.x, before.y));
     }
 }

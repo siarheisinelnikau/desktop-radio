@@ -1,5 +1,5 @@
 use super::*;
-use crate::placement::WindowPlacement;
+use crate::placement::{WindowAnchor, WindowPlacement};
 
 #[derive(Clone, Copy)]
 enum Gesture {
@@ -23,24 +23,66 @@ impl App {
         (if compact { COMPACT_WIDTH } else { WIDTH }, HEIGHT)
     }
 
-    pub(super) fn restore_popup_layout(&mut self) {
-        let compact = self.compact_destination();
-        let saved = if compact {
+    fn saved_placement(&self, compact: bool) -> Option<WindowPlacement> {
+        if compact {
             self.prefs.compact_window
         } else {
             self.prefs.main_window
-        };
-        self.layout_for(saved, compact);
+        }
     }
 
-    fn layout_for(&mut self, saved: Option<WindowPlacement>, compact: bool) {
-        let mut cursor = POINT::default();
-        unsafe { GetCursorPos(&mut cursor) };
+    pub(super) fn restore_popup_layout(&mut self) {
+        let compact = self.compact_destination();
+        if self.prefs.window_anchor.is_none() {
+            self.prefs.window_anchor = self.legacy_anchor();
+        }
         if let Some(layout) =
-            Layout::for_opening(saved, self.tray.rect(), cursor, Self::surface_size(compact))
+            self.layout_for(self.saved_placement(compact), self.prefs.window_anchor)
         {
             self.use_layout(layout, compact);
         }
+    }
+
+    fn legacy_anchor(&self) -> Option<WindowAnchor> {
+        // Keep the opening view at its old position when upgrading from separate placements.
+        let preferred = self.prefs.station_list_collapsed;
+        let (compact, saved) = self
+            .saved_placement(preferred)
+            .map(|saved| (preferred, saved))
+            .or_else(|| {
+                self.saved_placement(!preferred)
+                    .map(|saved| (!preferred, saved))
+            })?;
+        let layout = self.layout_for(Some(saved), None)?;
+        let (width, height) = Self::surface_size(compact);
+        let scale = layout.scale((width, height));
+        let pixels = |length| (length as f32 * scale).round().max(1.) as i32;
+        let size = (pixels(width), pixels(height));
+        Some(WindowAnchor::from_origin(
+            layout.fitted_origin(size),
+            size.0,
+        ))
+    }
+
+    pub(super) fn can_animate_panel_resize(&self, compact: bool) -> bool {
+        let Some(layout) = self.popup_layout else {
+            return false;
+        };
+        let target = self
+            .saved_placement(compact)
+            .map_or(layout, |saved| layout.with_saved(saved));
+        // A width-only transition would overshoot when the destination uses a different scale.
+        (self.scale - target.scale(Self::surface_size(compact))).abs() <= 0.0001
+    }
+
+    fn layout_for(
+        &self,
+        saved: Option<WindowPlacement>,
+        anchor: Option<WindowAnchor>,
+    ) -> Option<Layout> {
+        let mut cursor = POINT::default();
+        unsafe { GetCursorPos(&mut cursor) };
+        Layout::for_opening(saved, anchor, self.tray.rect(), cursor)
     }
 
     fn use_layout(&mut self, layout: Layout, compact: bool) {
@@ -222,21 +264,20 @@ impl App {
             unsafe { ReleaseCapture() };
         }
         let Some(record) = drag.candidate else { return };
-        if commit {
+        if commit && let Some(layout) = self.layout_for(Some(record), None) {
             let compact = self.compact_destination();
-            self.layout_for(Some(record), compact);
+            self.use_layout(layout, compact);
             let width = self.pixel(Self::surface_size(compact).0 as f32).max(1);
             let origin = self.popup_origin((width, self.popup_limit.1));
-            let saved = Some(WindowPlacement {
-                x: origin.x,
-                y: origin.y,
-                ..record
-            });
-            if compact {
-                self.prefs.compact_window = saved;
-            } else {
-                self.prefs.main_window = saved;
-            }
+            self.prefs.remember_player_placement(
+                compact,
+                WindowPlacement {
+                    x: origin.x,
+                    y: origin.y,
+                    ..record
+                },
+                WindowAnchor::from_origin(origin, width),
+            );
             self.restore_popup_layout();
             self.save_later();
         } else {
